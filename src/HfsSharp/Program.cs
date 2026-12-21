@@ -66,6 +66,12 @@ using var adminLogApi = new AdminLogApi(logs, security.Ips, events);
 adminLogApi.Register(api);
 var adminVfsApi = new AdminVfsApi(config, accounts);
 adminVfsApi.Register(api);
+var windowsIntegrationApi = new AdminWindowsIntegrationApi(
+    new WindowsShellIntegration(new WindowsShellRegistry()))
+{
+    PortStatus = () => ConfigPortStatus.FromHost(configHost, config.Current),
+};
+windowsIntegrationApi.Register(api);
 NotificationApi.Register(api, events);
 var auth = new AuthService(config, events, accounts, new AuthOptions
 {
@@ -110,6 +116,7 @@ var fileOps = new FileOpsService(config, accounts, store);
 fileOps.Register(api);
 browser.Ops = fileOps;
 var basicWeb = new BasicWebService(config, customHtml, browser, errorPages, accounts, auth, authApi);
+var webDav = new WebDavService(config, accounts, browser);
 security.Register(api);
 
 var hooks = new PipelineHooks
@@ -126,6 +133,7 @@ var hooks = new PipelineHooks
     AdminAccess = (context, state) => AdminAccessPolicy.CtxAdminAccess(state, config.Current, accounts, state.Account),
     BasicWeb = (context, state) => basicWeb.HandleAsync(context, state),
     GuiFiles = (context, state) => embeddedGuiFiles.HandleAsync(context, state),
+    WebDav = (context, state) => webDav.HandleAsync(context, state),
     ErrorPage = (context, state, status) => errorPages.SendAsync(context, state, status),
     SharedFiles = async (context, state) =>
         await uploads.HandleAsync(context, state).ConfigureAwait(false)

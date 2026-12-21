@@ -13,7 +13,7 @@
 3. `src/statWorker.js` 使用 `worker_threads` 在独立线程同步 `statSync` 避免占满 libuv 线程池，属于内部实现。**处理**：C# 直接用 `Task.Run`/专用线程 + `FileInfo` + 超时（`hfs-5ecb1c.6.6`）。
 4. 其余依赖（Koa、lodash、busboy、yazl、unzipper、iconv-lite、fswin、fs-x-attributes、ip2location-nodejs、nat-upnp、acme-client、node-forge、tssrp6a、fast-xml-parser、xxhashjs、yaml 等）均是普通库或原生模块，有明确的 .NET / Windows API 替代，**不涉及动态代码加载**。
 5. 浏览器端 JS（`customHtml` 的 `script` 分区、插件 `frontend_js`、`public/main.js`）在浏览器执行，服务端只需静态下发文本，不受 AOT 影响；由 Quasar 前端与注入契约承接（`5.2`、`5.3~5.7`、`5.8`）。
-6. 审计发现一个没有任务落点的功能：`src/commands.ts` 的交互式控制台命令（`node:readline`，如 `config`、`create-admin`、`status`、`transfers` 等）。**已新建任务 `hfs-5ecb1c.6.8`**。
+6. `src/commands.ts` 的交互式控制台命令（`node:readline`，如 `config`、`create-admin`、`status`、`transfers` 等）按用户要求从移植范围移除，不再实现。
 
 ## 2. 脚本 / 动态代码执行点
 
@@ -39,8 +39,8 @@
 | `minimist` | `argv.ts`、`const.ts` | CLI 参数解析 | `ConfigStartup` | `1.3` | 已完成 |
 | `mime-types` | `serveFile.ts` | MIME 识别 | `FileExtensionContentTypeProvider` + `mime` 覆盖 | `1.4` | 已完成 |
 | `picomatch` | `cross.ts`、`searchPattern.ts` | 通配符匹配 | `GlobMatcher`；搜索模式走 `2.4` | `1.4`、`2.4` | 基础匹配已完成 |
-| `yaml` | `config.ts`、`commands.ts` | config.yaml 读写 | 旧配置导入用限定 YAML 子集解析（或 AOT 验证过的 YamlDotNet 源生成）；新配置存 BLite | `8.2` | 不引入运行时完整 YAML 依赖 |
-| `@rejetto/kvstorage` | `persistence.ts`、`fileAttr.ts`、`ips.ts`、`uploadOwners.ts`、`plugins.ts` | JSONL kv 存储 | `HfsStore`（BLite）+ `ImportLegacyKvJsonLines` | `1.2` | 已完成迁移导入接口 |
+| `yaml` | `config.ts`、`commands.ts` | config.yaml 读写 | 新配置存 BLite；旧配置导入按用户要求移除 | `1.3` | 不引入运行时 YAML 依赖 |
+| `@rejetto/kvstorage` | `persistence.ts`、`fileAttr.ts`、`ips.ts`、`uploadOwners.ts`、`plugins.ts` | JSONL kv 存储 | `HfsStore`（BLite）；旧数据兼容与迁移按用户要求移除 | `1.2` | 底层 BLite 存储完成，迁移功能不实现 |
 | `busboy` | `multipartUpload.ts` | 流式 multipart 解析 | 自研/ASP.NET Core 流式 multipart reader（不整包入内存） | `2.5` | — |
 | `yazl` | `log.ts`（日志 zip） | ZIP 打包 | `System.IO.Compression.ZipArchive` | `1.4` | 已完成 |
 | `unzipper` | `util-files.ts`、`geo.ts` | 解压 geoip 包 | `ZipArchive` | `3.3` | — |
@@ -54,21 +54,21 @@
 | `acme-client` | `acme.ts` | ACME 证书申请/续期 | 自实现 RFC 8555 客户端（HttpClient + ECDSA/RSA JWS），http-01/dns-01 | `6.2` | — |
 | `node-forge` | `api.cert.ts` | 自签证书生成 | `CertificateRequest` → `SelfSignedCertificate` | `6.2` | 已在 6.1 实现生成部分 |
 | `tssrp6a` | `srp.ts`、`auth.ts`、`api.auth.ts`、`perm.ts` | SRP-6a 认证 | `System.Numerics.BigInteger` 自实现 SRP-6a | `3.2` | — |
-| `fast-xml-parser` | `webdav.ts`、`update.ts` | WebDAV XML / GitHub 响应 | `System.Xml.Linq`（AOT 安全） | `6.5`、`6.7` | — |
+| `fast-xml-parser` | `webdav.ts` | WebDAV XML | `System.Xml.Linq`（AOT 安全） | `6.5` | — |
 | `fast-glob` | `adminLang.ts`、`api.lang.ts`、`log.ts`、`plugins.ts`、`util-files.ts` | 文件匹配 | `Directory.EnumerateFiles` + `GlobMatcher` | 各任务 | 无外部依赖 |
-| `@gregoranders/csv` | `util-os.ts`（`tasklist /svc /fo csv`） | CSV 解析 | 自研 CSV 解析或用 WMI/ServiceController 替代命令 | `6.6` | — |
-| `find-process` | `listen.ts`（端口占用进程） | 端口冲突诊断 | `IPGlobalProperties`/netstat 解析或 `Process` 查询 | `6.3` | — |
-| `open` | `listen.ts`、`update.ts` | 打开默认浏览器/文件 | `Process.Start(new ProcessStartInfo(url) { UseShellExecute = true })` | `6.6` | Windows |
+| `@gregoranders/csv` | `util-os.ts`（`tasklist /svc /fo csv`） | CSV 解析 | 进程查询按用户要求移除，不移植 | — | — |
+| `find-process` | `listen.ts`（端口占用进程） | 端口冲突诊断 | 进程查询按用户要求移除，不移植 | — | — |
+| `open` | `listen.ts`、`update.ts` | 打开默认浏览器/文件 | 按用户要求移除，不移植 | — | — |
 | `valtio` / `valtio/utils` | `nat.ts`、`i18n.ts` | 响应式状态 | 普通 C# 类 + 锁/`Interlocked` | `6.3`、`4.3` | — |
 | `assert` / `events` / `util` | 多处 | 断言、事件、格式化 | BCL / `EventBus` / `FormatUtil` | `1.4` | 已完成 |
-| `child_process`、`node:readline`、`node:process`、`node:os`、`node:dns/promises`、`node:net`、`node:timers/promises`、`node:string_decoder`、`node:util/types`、`node:tls`、`node:url`、`node:stream/consumers`、`http`/`https`、`zlib`、`crypto`、`fs`、`fs/promises`、`path`、`stream` | 多处 | Node 内建能力 | 见第 4 节 | 各任务 | 无 Node 运行时残留 |
+| `child_process`、`node:readline`、`node:process`、`node:os`、`node:dns/promises`、`node:net`、`node:timers/promises`、`node:string_decoder`、`node:util/types`、`node:tls`、`node:url`、`node:stream/consumers`、`http`/`https`、`zlib`、`crypto`、`fs`、`fs/promises`、`path`、`stream` | 多处 | Node 内建能力 | 见第 4 节；`child_process`、`node:readline` 与更新相关能力按用户要求移除 | 各任务 | 无 Node 运行时残留 |
 
 ## 4. Node 内建模块替代
 
 | Node 模块 | 使用位置 | 替代 |
 |---|---|---|
-| `node:child_process` | `adminApis.ts:228`（`tasklist` 查 frpc）、`nat.ts:152`（`netstat -rn`）、`util-os.ts:46/76/99`（`df`/`runCmd`/`reg`）、`update.ts`（自更新子进程）、`webdav.ts:685`（macOS `dot_clean`，Windows 可移除） | 全部改 Windows API/P/Invoke 或 `Process`；自更新策略见 `6.7`；`dot_clean` 不移植 |
-| `node:readline` | `commands.ts` | 交互式控制台命令 → 新任务 `6.8` |
+| `node:child_process` | `adminApis.ts:228`（`tasklist` 查 frpc）、`nat.ts:152`（`netstat -rn`）、`util-os.ts:46/76/99`（`df`/`runCmd`/`reg`）、`update.ts`（自更新子进程）、`webdav.ts:685`（macOS `dot_clean`） | 按用户要求移除：进程/路由查询、`open_browser_at_start` 与自更新命令执行不再移植；Windows shell 集成改 Win32 API；`dot_clean` 不移植 |
+| `node:readline` | `commands.ts` | 交互式控制台命令按用户要求移除，不移植 |
 | `node:worker_threads` | `stat.ts`、`statWorker.js` | 线程池 `Task` + 超时 → `6.6` |
 | `node:vm` | `searchPattern.ts` | 自研匹配器 → `2.4` |
 | `node:crypto` | `listen.ts`、`serveFile.ts`、`api.auth.ts`、`auth.ts`、`index.ts`、`middlewares.ts`、`uploadOwners.ts`、`webdav.ts`、`sessionStamp.ts`、`acmeDns.ts`、`pluginUsage.ts` | `System.Security.Cryptography`（SHA256/HMACSHA256/RandomNumberGenerator） |
@@ -90,9 +90,9 @@
 ## 6. 不移植 / 降级项
 
 - `koa-better-http-proxy`：仅 `DEV` 下代理 Vite 开发服务器，不移植（开发期用 Vite 自身代理）。
-- macOS 专属分支：`webdav.ts` 的 `dot_clean`、`listen.ts`/`update.ts` 的 mac 路径、`util-os.ts` 的 `df`/`osascript` 等；Windows-only 目标下直接省略或返回不支持。
+- macOS 专属分支：`webdav.ts` 的 `dot_clean`、`util-os.ts` 的 `df`/`osascript` 等；Windows-only 目标下直接省略或返回不支持。`update.ts` 已按用户要求整体移除。
 - 前端构建/测试工具（`vite`、`playwright`、`tsc`、`sass` 等）只在 `web-quasar/` 前端工程内使用，不进入 C# 产物。
-- 在线插件生态（`github.ts` 在线插件、`pluginCatalog.ts`、`pluginUsage.ts`）：按用户指示后期再做 C# 插件，初期移除 JS 版本并在管理后台给出提示（`7.2`、`7.3`）。
+- 在线插件生态与 GitHub 服务（`github.ts`、`pluginCatalog.ts`、`pluginUsage.ts`）：按用户要求移除；JS 版本不移植，C# 插件体系仍按 `7.3`/`7.4` 保留本地接口与内置插件。
 - `server_code` 配置值：兼容读取、忽略执行并记录警告（`7.2`）。
 
 ## 6.1 前端构建体积基线（`5.1`）
@@ -101,10 +101,19 @@
 
 | 入口 | 单文件 HTML | gzip 产物 |
 |---|---:|---:|
-| admin | 464.8 KB | 129.4 KB |
-| frontend | 464.2 KB | 129.1 KB |
+| admin | 464.8 KB | 136.7 KB |
+| frontend | 464.2 KB | 162.6 KB |
 
-产物写入 `src/HfsSharp/WebUI/*.gz` 并由 `.csproj` 以 `EmbeddedResource` 内嵌；页面只含内联 favicon，无外链脚本、样式、字体或 CDN 请求。日常 `dotnet build` / `dotnet publish` 不依赖 Node。
+gzip 产物取当前签入文件的实测值；单文件 HTML 列为早期构建记录，随前端改动会变化，以 [docs/performance.md](performance.md) 的最新基线为准。产物写入 `src/HfsSharp/WebUI/*.gz` 并由 `.csproj` 以 `EmbeddedResource` 内嵌；页面只含内联 favicon，无外链脚本、样式、字体或 CDN 请求。日常 `dotnet build` / `dotnet publish` 不依赖 Node。
+
+## 6.2 AOT / 依赖最终验收（任务 `hfs-5ecb1c.6.6.5`）
+
+审计范围只覆盖产品工程 `src/HfsSharp/`；`ref/` 是只读参考源码，`web-quasar/` 与 `scripts/build-web.ps1` 只在需要重新生成前端资源时使用，均不进入运行时产物。
+
+- 运行时 NuGet 依赖只有 `BLite` 5.4.0；`Microsoft.Windows.SDK.CPP.x64` 仅作为 `PackageDownload` 提供 AOT 链接期导入库。
+- C# 源码中不存在 `child_process`、`node:`、`Process.Start(`、`Assembly.Load(`、`Activator.CreateInstance`、`Encoding.GetEncoding(`、`CodePagesEncodingProvider`、Jint/ClearScript 等动态脚本运行时调用。
+- 自动化测试：`tests/HfsSharp.Tests/AotAuditTests.cs` 固化依赖白名单、禁用 API 扫描、内嵌 WebUI 资源与单文件产物检查。
+- 发布命令：`pwsh scripts/publish.ps1`。实测无 AOT 警告，`artifacts/publish/win-x64/` 仅含 `hfs.exe`（当前约 16.7 MB，win-x64 NativeAOT 单文件；最新测量见 [docs/performance.md](performance.md)）。
 
 ## 7. 源模块 → 任务对照（覆盖 `src/` 全部服务端文件）
 
@@ -137,13 +146,13 @@
 | `6.4` DDNS/ACME DNS | `ddns.ts`、`acmeDns.ts` |
 | `6.5` WebDAV | `webdav.ts`、`deletePermission.ts`（WebDAV 锁校验部分） |
 | `6.6` Windows 平台 | `util-os.ts`、`util-files.ts`（UNC/stat/编码）、`stat.ts`、`statWorker.js`、`fileAttr.ts`、`vfs.ts`（fswin）、`walkDir.ts`（fswin）、`webdav.ts`（fswin）、`api.cert.ts`（iconv） |
-| `6.7` 更新/GitHub | `update.ts`、`updateChangelog.ts`、`github.ts`、`pluginCatalog.ts` |
-| `6.8` 控制台命令（新增） | `commands.ts`（readline 交互、`config`、`create-admin`、`status`、`transfers`、`purge-file-attr` 等） |
+| `6.7` 更新/GitHub | 按用户要求移除，不移植 |
+| `6.8` 控制台命令 | 按用户要求移除，不移植 |
 | `7.1` 审计 | 本文件 |
 | `7.2` 脚本剥离 | `plugins.ts`、`serverCode.ts`、`api.plugins.ts`、`plugins.ts` 的配置校验部分、`frontEndApis.ts`（`customRest` 插件部分） |
-| `7.3` C# 插件体系 | `plugins.ts`（生命周期/事件/API 面）、`makeQ.ts`、`pluginCatalog.ts`、`pluginUsage.ts` |
+| `7.3` C# 插件体系 | `plugins.ts`（生命周期/事件/API 面）、`makeQ.ts`；在线目录/使用统计按用户要求移除 |
 | `7.4` 内置插件 | `ref/plugins/antibrute`、`download-counter`、`list-uploader`（含 `public/main.js` 的 Quasar 前端替代） |
 | `8.1` 测试基础设施 | 原 `tests/`、`e2e/` 的场景迁移 |
-| `8.2` 旧数据迁移 | `watchLoad.ts`（config.yaml 导入/写回）、`customHtml.ts`（custom.html）、`persistence.ts`、`uploadOwners.ts`、`ips.ts`、`fileAttr.ts`、`plugins_config`/`enable_plugins` 映射 |
+| `8.2` 旧数据迁移 | 按用户要求移除，不移植 |
 | `8.3` 文档/基线 | README、本审计、移植说明、性能/体积记录 |
 | `8.4` 发布验收 | 全量单 exe 验收 |

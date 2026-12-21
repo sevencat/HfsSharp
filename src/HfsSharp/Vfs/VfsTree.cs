@@ -193,6 +193,11 @@ public sealed class VfsTree
         return ret;
     }
 
+    /// <summary>HFS smart_unc_folder_detection heuristic: UNC shares without a dot in the final name are folders.</summary>
+    public static bool IsSmartUncFolderCandidate(string? source) =>
+        source is not null && source.StartsWith(@"\\", StringComparison.Ordinal)
+        && !VfsNode.DeriveName(source).Contains('.');
+
     /// <summary>True for folders, false for files, null when the disk path does not exist.</summary>
     public bool? SetIsFolder(VfsNode node)
     {
@@ -200,8 +205,7 @@ public sealed class VfsTree
             return null;
         if (PathUtil.HasFinalSlash(node.Source))
             return true;
-        if (_config.SmartUncFolderDetection && node.Source.StartsWith(@"\\", StringComparison.Ordinal)
-            && !VfsNode.DeriveName(node.Source).Contains('.'))
+        if (_config.SmartUncFolderDetection && IsSmartUncFolderCandidate(node.Source))
             return true;
         try
         {

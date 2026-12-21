@@ -24,6 +24,7 @@ public static class HfsUris
     public const int HttpCreated = 201;
     public const int HttpNoContent = 204;
     public const int HttpPartialContent = 206;
+    public const int HttpMultiStatus = 207;
     public const int HttpMovedPermanently = 301;
     public const int HttpTemporaryRedirect = 302;
     public const int HttpNotModified = 304;

@@ -272,12 +272,13 @@ public sealed class HfsPipeline
         if (_hooks.BasicWeb is not null && await _hooks.BasicWeb(context, state).ConfigureAwait(false))
             return;
 
-        // 18. guiFilesMiddleware
-        if (await GuiFilesAsync(context, state, cfg).ConfigureAwait(false))
+        // 18. webdav runs before GUI files: the SPA shell only serves GET/HEAD/OPTIONS
+        // and would otherwise answer DAV methods on the root path with 405.
+        if (_hooks.WebDav is not null && await _hooks.WebDav(context, state).ConfigureAwait(false))
             return;
 
-        // 19. webdav
-        if (_hooks.WebDav is not null && await _hooks.WebDav(context, state).ConfigureAwait(false))
+        // 19. guiFilesMiddleware
+        if (await GuiFilesAsync(context, state, cfg).ConfigureAwait(false))
             return;
 
         // 20. serveSharedFiles

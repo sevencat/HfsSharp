@@ -618,18 +618,16 @@ public sealed class FileBrowserService
             return (null, null, null);
         try
         {
-            var work = Task.Run(() =>
-            {
-                FileSystemInfo? info = Directory.Exists(source) ? new DirectoryInfo(source) : new FileInfo(source);
-                info?.Refresh();
-                return info is not null && info.Exists ? info : null;
-            }, ct);
-            var info = await work.WaitAsync(TimeSpan.FromSeconds(Math.Max(1, timeoutSeconds)), ct).ConfigureAwait(false);
+            var info = await SlowFileStat.ProbeAsync(source, timeoutSeconds, ct).ConfigureAwait(false);
             if (info is null)
                 return (null, null, null);
             return (info is FileInfo file ? file.Length : null,
                 new DateTimeOffset(info.LastWriteTimeUtc, TimeSpan.Zero),
                 new DateTimeOffset(info.CreationTimeUtc, TimeSpan.Zero));
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
         }
         catch
         {

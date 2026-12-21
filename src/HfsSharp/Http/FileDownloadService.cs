@@ -295,13 +295,7 @@ public sealed class FileDownloadService
     {
         try
         {
-            var work = Task.Run(() =>
-            {
-                var info = new FileInfo(path);
-                info.Refresh();
-                return info.Exists ? info : null;
-            }, ct);
-            var info = await work.WaitAsync(TimeSpan.FromSeconds(Math.Max(1, timeoutSeconds)), ct).ConfigureAwait(false);
+            var info = await SlowFileStat.ProbeFileAsync(path, timeoutSeconds, ct).ConfigureAwait(false);
             return info is null ? (null, HfsUris.HttpNotFound) : (info, HfsUris.HttpOk);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)

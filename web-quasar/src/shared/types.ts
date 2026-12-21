@@ -21,6 +21,47 @@ export interface PluginStatus {
   updates: number
 }
 
+export interface PortStatusInfo {
+  listening?: boolean
+  port?: number
+  configuredPort?: number
+}
+
+export interface StatusInfo {
+  started?: string
+  build?: string
+  version?: string
+  apiVersion?: number
+  compatibleApiVersion?: number
+  http?: PortStatusInfo
+  https?: PortStatusInfo
+  platform?: string
+  cwd?: string
+  configFile?: string
+  urls?: { http?: string[], https?: string[] }
+  ips?: string[]
+  connectionAddress?: string
+  baseUrl?: string
+  roots?: Record<string, string>
+  anyAccountCanLoginAdmin?: boolean
+  updatePossible?: boolean
+  previousVersionAvailable?: boolean
+  autoCheckUpdateResult?: unknown
+  alerts?: string[]
+  proxyDetected?: boolean
+  cloudflareDetected?: boolean
+  ram?: number
+  acmeRenewError?: string | null
+  blacklistedInstalledPlugins?: string[]
+  frpDetected?: boolean
+}
+
+export interface VfsConfig {
+  children?: unknown[]
+  source?: string
+  [key: string]: unknown
+}
+
 export interface FileEntry {
   name: string
   path: string
