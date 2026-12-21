@@ -424,3 +424,13 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+/ref
+/AGENTS.md
+/.bdsharp
+/.codebuddy
+
+# HfsSharp build/publish outputs
+artifacts/
+# Frontend (Quasar) dependencies and build outputs
+web-quasar/node_modules/
+web-quasar/dist/

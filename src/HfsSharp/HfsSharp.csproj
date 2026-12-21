@@ -1,0 +1,63 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>hfs</AssemblyName>
+    <RootNamespace>HfsSharp</RootNamespace>
+    <Version>3.4.3</Version>
+
+    <!-- Native AOT, Windows only -->
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <StripSymbols>true</StripSymbols>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+
+    <!-- Size trimming (measured: Kestrel + BLite ~8.5 MB) -->
+    <IlcOptimizationPreference>Size</IlcOptimizationPreference>
+    <StackTraceSupport>false</StackTraceSupport>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <EventSourceSupport>false</EventSourceSupport>
+    <DebuggerSupport>false</DebuggerSupport>
+    <MetricsSupport>false</MetricsSupport>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+    <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
+    <EnableUnsafeUTF7Encoding>false</EnableUnsafeUTF7Encoding>
+    <ServerGarbageCollector>false</ServerGarbageCollector>
+    <AutoreleasePoolSupport>false</AutoreleasePoolSupport>
+    <IlcGenerateCompleteTypeMetadata>false</IlcGenerateCompleteTypeMetadata>
+    <EventPipeSupport>false</EventPipeSupport>
+
+    <!-- No static web assets pipeline: UI is embedded as a gzip resource -->
+    <EnableDefaultContentItems>false</EnableDefaultContentItems>
+    <StaticWebAssetsEnabled>false</StaticWebAssetsEnabled>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BLite" Version="5.4.0" />
+    <!-- Provides Windows SDK import libraries for NativeAOT linking when the Windows SDK is not installed -->
+    <PackageDownload Include="Microsoft.Windows.SDK.CPP.x64" Version="[10.0.26100.7705]" />
+  </ItemGroup>
+
+  <!--
+    Pre-compressed single-file UI pages produced by web-quasar/scripts/postbuild.mjs.
+    Built artefacts are checked in so daily builds do not require Node.js.
+  -->
+  <ItemGroup>
+    <None Remove="WebUI\admin.index.html.gz" Condition="Exists('WebUI\admin.index.html.gz')" />
+    <EmbeddedResource Include="WebUI\admin.index.html.gz"
+                      Condition="Exists('WebUI\admin.index.html.gz')"
+                      LogicalName="HfsSharp.WebUI.admin.index.html.gz" />
+    <None Remove="WebUI\frontend.index.html.gz" Condition="Exists('WebUI\frontend.index.html.gz')" />
+    <EmbeddedResource Include="WebUI\frontend.index.html.gz"
+                      Condition="Exists('WebUI\frontend.index.html.gz')"
+                      LogicalName="HfsSharp.WebUI.frontend.index.html.gz" />
+  </ItemGroup>
+
+</Project>
