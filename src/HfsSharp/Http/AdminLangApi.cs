@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using HfsSharp.Foundation;
+using HfsSharp.Plugins;
 using HfsSharp.Storage;
 using Microsoft.AspNetCore.Http;
 
@@ -22,11 +23,15 @@ public sealed class LanguageService
         RegexOptions.CultureInvariant);
 
     private readonly HfsStore _store;
-    private readonly ConcurrentDictionary<string, JsonObject> _adminCache = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, JsonObject> _userCache = new(StringComparer.Ordinal);
+    private readonly PluginTranslationCatalog? _pluginTranslations;
+    private readonly ConcurrentDictionary<string, (int Version, JsonObject Data)> _adminCache = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, (int Version, JsonObject Data)> _userCache = new(StringComparer.Ordinal);
 
-    public LanguageService(HfsStore store) =>
+    public LanguageService(HfsStore store, PluginTranslationCatalog? pluginTranslations = null)
+    {
         _store = store ?? throw new ArgumentNullException(nameof(store));
+        _pluginTranslations = pluginTranslations;
+    }
 
     public static string NormalizeCode(string code)
     {
@@ -106,18 +111,20 @@ public sealed class LanguageService
         GetCachedLangData(_userCache, UserPrefix, code);
 
     private JsonObject GetCachedLangData(
-        ConcurrentDictionary<string, JsonObject> cache,
+        ConcurrentDictionary<string, (int Version, JsonObject Data)> cache,
         string prefix,
         string code)
     {
         var normalized = NormalizeCode(code);
         if (normalized.Length == 0)
             normalized = EmbeddedLanguage;
-        if (cache.TryGetValue(normalized, out var cached))
-            return (JsonObject)cached.DeepClone();
+        var version = _pluginTranslations?.Version ?? 0;
+        if (cache.TryGetValue(normalized, out var cached) && cached.Version == version)
+            return (JsonObject)cached.Data.DeepClone();
         var data = TryParse(_store.GetString(prefix + normalized)) ?? EmbeddedData();
+        _pluginTranslations?.MergeInto(data, normalized);
         var stored = (JsonObject)data.DeepClone();
-        cache[normalized] = stored;
+        cache[normalized] = (version, stored);
         return (JsonObject)stored.DeepClone();
     }
 

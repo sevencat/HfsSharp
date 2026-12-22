@@ -239,7 +239,7 @@ public sealed class EmbeddedGuiFiles
             ["splitUploads"] = cfg.SplitUploads,
             ["kb"] = cfg.Size1024 ? 1024 : 1000,
             ["session"] = await GetSessionAsync(state).ConfigureAwait(false),
-            ["plugins"] = new JsonObject(),
+            ["plugins"] = BuildFrontendPluginConfig(cfg),
             ["loadScripts"] = new JsonArray(),
             ["pluginMessage"] = PluginServiceMessages.Disabled,
             ["lang"] = isAdmin ? _languages.GetAdminLangData(langCode) : _languages.GetUserLangData(langCode),
@@ -259,6 +259,23 @@ public sealed class EmbeddedGuiFiles
             }
             result["adminLangs"] = langs;
             result["adminLang"] = cfg.AdminLang;
+        }
+        return result;
+    }
+
+    private static JsonObject BuildFrontendPluginConfig(HfsConfig cfg)
+    {
+        var result = new JsonObject();
+        foreach (var (id, element) in cfg.PluginsConfig)
+        {
+            if (element.ValueKind != JsonValueKind.Object)
+                continue;
+            var value = JsonNode.Parse(element.GetRawText()) as JsonObject ?? new JsonObject();
+            if (id == "download-counter" && value["where"] is null)
+                value["where"] = "menu";
+            if (id == "list-uploader" && value["display"] is null)
+                value["display"] = "ip+user";
+            result[id] = value;
         }
         return result;
     }

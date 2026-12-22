@@ -120,6 +120,7 @@ public sealed class FileDownloadService
 
         if (node.GuiAsset == true)
             state.MarkConsiderAsGui();
+        state.DownloadNode = node;
 
         if (!AllowedReferer(state, cfg))
         {

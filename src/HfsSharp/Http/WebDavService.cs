@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
@@ -56,16 +57,25 @@ public sealed class WebDavService
     private readonly HfsConfigService _config;
     private readonly AccountService _accounts;
     private readonly FileBrowserService _browser;
+    private readonly UploadService? _uploads;
+    private readonly FileOpsService? _fileOps;
     private readonly WebDavLockStore _locks = new();
     private readonly ExpiringCache<string, bool> _webdavPrompted = new(AgentCacheTtl);
     private readonly ExpiringCache<string, bool> _detectedAgents = new(AgentCacheTtl);
     private readonly ConcurrentDictionary<string, Regex> _agentPatterns = new(StringComparer.Ordinal);
 
-    public WebDavService(HfsConfigService config, AccountService accounts, FileBrowserService browser)
+    public WebDavService(
+        HfsConfigService config,
+        AccountService accounts,
+        FileBrowserService browser,
+        UploadService? uploads = null,
+        FileOpsService? fileOps = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _accounts = accounts ?? throw new ArgumentNullException(nameof(accounts));
         _browser = browser ?? throw new ArgumentNullException(nameof(browser));
+        _uploads = uploads;
+        _fileOps = fileOps;
     }
 
     public async Task<bool> HandleAsync(HttpContext context, HfsRequestState state)
@@ -385,6 +395,30 @@ public sealed class WebDavService
             return true;
         }
 
+        if (_uploads is not null)
+        {
+            // WebDAV overwrites the addressed resource; it never uses HFS auto-numbering.
+            var query = state.Query ??= new JsonObject();
+            query.TryGetPropertyValue("existing", out var previous);
+            query["existing"] = "overwrite";
+            try
+            {
+                var result = await _uploads.HandlePutCoreAsync(context, state, path).ConfigureAwait(false);
+                var status = result.Status == HfsUris.HttpOk
+                    ? existing is null ? HfsUris.HttpCreated : HfsUris.HttpNoContent
+                    : result.Status;
+                await WriteEmptyAsync(context, status).ConfigureAwait(false);
+                return true;
+            }
+            finally
+            {
+                if (previous is null)
+                    query.Remove("existing");
+                else
+                    query["existing"] = previous.DeepClone();
+            }
+        }
+
         var target = Path.Combine(parent.Source!, name);
         try
         {
@@ -460,6 +494,14 @@ public sealed class WebDavService
         if (!check.IsAllowed)
         {
             await DenyAsync(context, check.Code).ConfigureAwait(false);
+            return true;
+        }
+        if (_fileOps is not null)
+        {
+            var status = await _fileOps.DeleteSharedAsync(context, state, path).ConfigureAwait(false);
+            if (status == HfsUris.HttpOk)
+                _locks.Release(path, descendants: true);
+            await WriteEmptyAsync(context, status == HfsUris.HttpOk ? HfsUris.HttpNoContent : status).ConfigureAwait(false);
             return true;
         }
         try

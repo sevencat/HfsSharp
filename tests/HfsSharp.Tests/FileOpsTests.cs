@@ -5,6 +5,7 @@ using HfsSharp.Accounts;
 using HfsSharp.Config;
 using HfsSharp.Foundation;
 using HfsSharp.Http;
+using HfsSharp.Plugins;
 using HfsSharp.Storage;
 using Microsoft.AspNetCore.Http;
 using Xunit;
@@ -19,6 +20,7 @@ public sealed class FileOpsTests : IDisposable
     private readonly HfsConfigService _config;
     private readonly AccountService _accounts;
     private readonly ApiDispatcher _dispatcher;
+    private readonly EventBus _events = new();
     private readonly FileOpsService _ops;
 
     public FileOpsTests()
@@ -30,7 +32,7 @@ public sealed class FileOpsTests : IDisposable
         _config = new HfsConfigService(_store);
         _accounts = new AccountService(_config, new EventBus());
         _dispatcher = new ApiDispatcher();
-        _ops = new FileOpsService(_config, _accounts, _store);
+        _ops = new FileOpsService(_config, _accounts, _store, _events);
         _ops.Register(_dispatcher);
         SetVfs("{\"source\":" + JsonSerializer.Serialize(_root)
             + ",\"can_upload\":true,\"can_delete\":true}");
@@ -266,6 +268,26 @@ public sealed class FileOpsTests : IDisposable
     }
 
     [Fact]
+    public async Task GetFileDetails_Emits_UploadOwner_To_Plugins()
+    {
+        var admin = SeedAdmin();
+        SetConfig("show_uploader", "true");
+        File.WriteAllText(Path.Combine(_root, "owner.txt"), "x");
+        SeedOwner("/owner.txt");
+        PluginFileDetailsEventArgs? seen = null;
+        _events.On<PluginFileDetailsEventArgs>(PluginEventNames.FileDetails, args => seen = args);
+
+        var (_, details) = await CallAsync(
+            "get_file_details", new JsonObject { ["uris"] = Strings("/owner.txt") }, admin);
+
+        Assert.NotNull(seen);
+        Assert.NotNull(seen!.Owner);
+        Assert.Equal("203.0.113.9", seen.Owner!.Ip);
+        Assert.NotNull(details!["details"]![0]);
+        Assert.Equal("203.0.113.9", details["details"]![0]!["upload"]!["ip"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task SetUploadApproved_Updates_Active_Content_Metadata_For_Admin()
     {
         var admin = SeedAdmin();
@@ -365,5 +387,82 @@ public sealed class FileOpsTests : IDisposable
 
         Assert.Equal(HfsUris.HttpForbidden, context.Response.StatusCode);
         Assert.True(File.Exists(Path.Combine(_root, "keep.txt")));
+    }
+
+    private async Task<DefaultHttpContext> HttpDeleteAsync(string path, string method = "DELETE")
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Method = method;
+        context.Request.Path = path;
+        context.Request.Host = new HostString("example.com");
+        context.Response.Body = new MemoryStream();
+        var state = new HfsRequestState
+        {
+            Context = context,
+            ClientIp = "203.0.113.9",
+            Host = "example.com",
+            Path = path,
+            OriginalPath = path,
+            Query = new JsonObject(),
+        };
+        context.Items[HfsRequestState.ItemKey] = state;
+        Assert.Equal(method == "DELETE", await _ops.HandleHttpDeleteAsync(context, state));
+        return context;
+    }
+
+    [Fact]
+    public async Task Http_Delete_Removes_File_Owner_Metadata_And_Comment()
+    {
+        var source = Path.Combine(_root, "http-delete.txt");
+        File.WriteAllText(source, "data");
+        SeedOwner("/http-delete.txt");
+        SeedMeta("/http-delete.txt");
+        DescriptIon.Set(source, "bye", DescriptIon.ResolveEncoding(_config.Current.DescriptIonEncoding));
+
+        var context = await HttpDeleteAsync("/http-delete.txt");
+
+        Assert.Equal(HfsUris.HttpOk, context.Response.StatusCode);
+        Assert.False(File.Exists(source));
+        Assert.Null(_ops.GetUploadOwner("/http-delete.txt"));
+        Assert.Null(ReadMeta("/http-delete.txt"));
+        Assert.Null(_ops.GetComment(source, _config.Current));
+    }
+
+    [Fact]
+    public async Task Http_Delete_Honors_Permission_And_Deleting_Event()
+    {
+        var source = Path.Combine(_root, "guarded.txt");
+        File.WriteAllText(source, "data");
+        SetVfs("{\"source\":" + JsonSerializer.Serialize(_root)
+            + ",\"can_upload\":true,\"can_delete\":false}");
+        var denied = await HttpDeleteAsync("/guarded.txt");
+        Assert.Equal(HfsUris.HttpForbidden, denied.Response.StatusCode);
+        Assert.True(File.Exists(source));
+
+        SetVfs("{\"source\":" + JsonSerializer.Serialize(_root)
+            + ",\"can_upload\":true,\"can_delete\":true}");
+        var cancel = _events.On("deleting", (_, ctx) =>
+        {
+            ctx.PreventDefault();
+            return null;
+        });
+        var prevented = await HttpDeleteAsync("/guarded.txt");
+        Assert.Equal(HfsUris.HttpFailedDependency, prevented.Response.StatusCode);
+        Assert.True(File.Exists(source));
+        cancel();
+
+        var deleted = await HttpDeleteAsync("/guarded.txt");
+        Assert.Equal(HfsUris.HttpOk, deleted.Response.StatusCode);
+        Assert.False(File.Exists(source));
+    }
+
+    [Fact]
+    public async Task Http_Delete_Ignores_Other_Methods_And_Missing_Files()
+    {
+        var get = await HttpDeleteAsync("/missing.txt", "GET");
+        Assert.Equal(HfsUris.HttpOk, get.Response.StatusCode);
+
+        var missing = await HttpDeleteAsync("/missing.txt");
+        Assert.Equal(HfsUris.HttpNotFound, missing.Response.StatusCode);
     }
 }

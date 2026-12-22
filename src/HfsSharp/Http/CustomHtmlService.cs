@@ -1,6 +1,7 @@
 using System.Text;
 using System.Text.RegularExpressions;
 using HfsSharp.Config;
+using HfsSharp.Plugins;
 using HfsSharp.Storage;
 
 namespace HfsSharp.Http;
@@ -25,21 +26,49 @@ public sealed class CustomHtmlService
 
     private readonly HfsStore _store;
     private readonly HfsConfigService _config;
+    private readonly PluginExtensionRegistry? _plugins;
 
-    public CustomHtmlService(HfsStore store, HfsConfigService config)
+    public CustomHtmlService(
+        HfsStore store,
+        HfsConfigService config,
+        PluginExtensionRegistry? plugins = null)
     {
         _store = store ?? throw new ArgumentNullException(nameof(store));
         _config = config ?? throw new ArgumentNullException(nameof(config));
+        _plugins = plugins;
     }
 
     public bool Enabled => !_config.Current.DisableCustomHtml;
 
     public string GetText() => _store.GetString(HfsKeys.CustomHtmlKey) ?? "";
 
-    public string GetSection(string name) =>
-        Enabled && KnownSections.Contains(name) ? GetSections().GetValueOrDefault(name, "") : "";
+    /// <summary>
+    /// HFS semantics: plugin sections are appended even when the user's
+    /// custom.html is disabled; only the core section is suppressed.
+    /// </summary>
+    public string GetSection(string name)
+    {
+        var core = Enabled && KnownSections.Contains(name)
+            ? GetSectionsCore().GetValueOrDefault(name, "")
+            : "";
+        return AppendPluginSections(core, name);
+    }
 
     public Dictionary<string, string> GetSections()
+    {
+        var result = Enabled ? GetSectionsCore() : EmptySections();
+        foreach (var name in _plugins?.CustomHtmlSectionNames ?? [])
+        {
+            var extras = _plugins!.GetCustomHtmlSections(name);
+            if (extras.Count == 0)
+                continue;
+            result.TryGetValue(name, out var core);
+            result[name] = AppendPluginSections(core ?? "", name);
+        }
+        return result;
+    }
+
+    private Dictionary<string, string> GetSectionsCore()
     {
         var result = EmptySections();
         var text = GetText();
@@ -64,7 +93,17 @@ public sealed class CustomHtmlService
         return result;
     }
 
-    public Dictionary<string, string> GetActiveSections() => Enabled ? GetSections() : EmptySections();
+    public Dictionary<string, string> GetActiveSections() => GetSections();
+
+    private string AppendPluginSections(string core, string sectionName)
+    {
+        if (_plugins is null)
+            return core;
+        var extras = _plugins.GetCustomHtmlSections(sectionName);
+        return extras.Count == 0
+            ? core
+            : core + (core.Length > 0 ? "\n" : "") + string.Join("\n", extras);
+    }
 
     public void SaveSections(IReadOnlyDictionary<string, string> sections)
     {

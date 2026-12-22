@@ -18,7 +18,34 @@ export interface PluginStatus {
   enabled: boolean
   message: string
   installed: number
-  updates: number
+}
+
+export interface PluginConfigFieldSchema {
+  type?: 'string' | 'number' | 'boolean' | 'select'
+  label?: string
+  helperText?: string
+  unit?: string
+  defaultValue?: unknown
+  min?: number
+  max?: number
+  xs?: number
+  frontend?: boolean
+  options?: Array<{ value: string, label: string }>
+}
+
+export interface PluginDescriptorSchema {
+  id: string
+  name: string
+  version: string
+  description?: string
+  enabled: boolean
+  state: string
+  config?: Record<string, PluginConfigFieldSchema>
+  configDialog?: { maxWidth?: string, sx?: { maxWidth?: string } }
+}
+
+export interface PluginSchemasResponse extends PluginStatus {
+  list: PluginDescriptorSchema[]
 }
 
 export interface PortStatusInfo {

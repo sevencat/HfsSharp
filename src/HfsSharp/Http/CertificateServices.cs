@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
 using System.Runtime.CompilerServices;
@@ -8,6 +9,7 @@ using System.Text.Json.Nodes;
 using System.Threading.Channels;
 using HfsSharp.Config;
 using HfsSharp.Foundation;
+using Microsoft.AspNetCore.Http;
 
 namespace HfsSharp.Http;
 
@@ -55,49 +57,19 @@ public interface IAcmeService
     IAsyncEnumerable<AcmeStatus> SubscribeStatusAsync(CancellationToken cancellationToken = default);
 }
 
-/// <summary>
-/// No-network ACME service. Settings are persisted in HfsConfig; requests end in an
-/// explicit error status so the admin UI gets a stable, HFS-shaped failure.
-/// </summary>
-public sealed class PlaceholderAcmeService : IAcmeService
+/// <summary>Persists ACME settings using the HFS configuration keys.</summary>
+internal sealed class AcmeSettingsStore(HfsConfigService config)
 {
-    public const string StatusEvent = "acmeStatus";
-
-    private readonly HfsConfigService _config;
-    private readonly EventBus _events;
-    private readonly TimeSpan _requestDelay;
-    private AcmeStatus _status = new(0, "idle", "");
-
-    public PlaceholderAcmeService(
-        HfsConfigService config,
-        EventBus events,
-        TimeSpan? requestDelay = null)
+    public AcmeSettings Get()
     {
-        _config = config ?? throw new ArgumentNullException(nameof(config));
-        _events = events ?? throw new ArgumentNullException(nameof(events));
-        _requestDelay = requestDelay is { } delay && delay >= TimeSpan.Zero
-            ? delay
-            : TimeSpan.FromMilliseconds(20);
-    }
-
-    public AcmeStatus Current => Volatile.Read(ref _status);
-
-    public Task<AcmeSettings> GetSettingsAsync(CancellationToken cancellationToken = default)
-    {
-        var config = _config.Current;
-        var dns = new List<AcmeDnsConfig>(config.AcmeDns.Count);
-        foreach (var element in config.AcmeDns)
+        var current = config.Current;
+        var dns = new List<AcmeDnsConfig>(current.AcmeDns.Count);
+        foreach (var element in current.AcmeDns)
             dns.Add(ParseDns(element));
-        return Task.FromResult(new AcmeSettings(
-            config.AcmeDomain,
-            config.AcmeRenew,
-            config.AcmeChallenge,
-            dns));
+        return new AcmeSettings(current.AcmeDomain, current.AcmeRenew, current.AcmeChallenge, dns);
     }
 
-    public Task<AcmeSettings> SetSettingsAsync(
-        AcmeSettings settings,
-        CancellationToken cancellationToken = default)
+    public AcmeSettings Set(AcmeSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
         var dnsArray = new JsonArray();
@@ -114,28 +86,63 @@ public sealed class PlaceholderAcmeService : IAcmeService
                 ["credentials"] = credentials,
             });
         }
-        _config.SetValues(new Dictionary<string, JsonElement?>
+        config.SetValues(new Dictionary<string, JsonElement?>
         {
             ["acme_domain"] = ToElement(JsonValue.Create(settings.Domain)),
             ["acme_renew"] = ToElement(JsonValue.Create(settings.Renew)),
             ["acme_challenge"] = ToElement(JsonValue.Create(settings.Challenge)),
             ["acme_dns"] = ToElement(dnsArray),
         });
-        return GetSettingsAsync(cancellationToken);
+        return Get();
     }
 
-    public AcmeRequest StartRequest(
-        string domain,
-        string? email,
-        IReadOnlyList<string> altNames,
-        CancellationToken cancellationToken = default)
+    private static AcmeDnsConfig ParseDns(JsonElement element)
     {
-        var id = Current.Id + 1;
-        Publish(new AcmeStatus(id, "running", "Starting certificate request", domain));
-        return new AcmeRequest(id, CompleteAsync(id, domain, altNames, cancellationToken));
+        var id = element.TryGetProperty("id", out var idElement) ? idElement.GetString() ?? "" : "";
+        var provider = element.TryGetProperty("provider", out var providerElement)
+            ? providerElement.GetString() ?? ""
+            : "";
+        var version = element.TryGetProperty("config_version", out var versionElement)
+            && versionElement.TryGetInt32(out var parsedVersion)
+            ? parsedVersion
+            : 0;
+        var credentials = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (element.TryGetProperty("credentials", out var credentialsElement)
+            && credentialsElement.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in credentialsElement.EnumerateObject())
+                credentials[property.Name] = property.Value.GetString() ?? "";
+        }
+        return new AcmeDnsConfig(id, provider, version, credentials);
     }
 
-    public async IAsyncEnumerable<AcmeStatus> SubscribeStatusAsync(
+    private static JsonElement ToElement(JsonNode? node)
+    {
+        using var document = JsonDocument.Parse(node?.ToJsonString() ?? "null");
+        return document.RootElement.Clone();
+    }
+}
+
+/// <summary>Publishes ACME status transitions and streams them to SSE subscribers.</summary>
+public sealed class AcmeStatusTracker
+{
+    public const string StatusEvent = "acmeStatus";
+
+    private readonly EventBus _events;
+    private AcmeStatus _status = new(0, "idle", "");
+
+    public AcmeStatusTracker(EventBus events) =>
+        _events = events ?? throw new ArgumentNullException(nameof(events));
+
+    public AcmeStatus Current => Volatile.Read(ref _status);
+
+    public void Publish(AcmeStatus status)
+    {
+        Volatile.Write(ref _status, status);
+        _events.Emit(StatusEvent, status);
+    }
+
+    public async IAsyncEnumerable<AcmeStatus> SubscribeAsync(
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var channel = Channel.CreateUnbounded<AcmeStatus>(
@@ -164,6 +171,130 @@ public sealed class PlaceholderAcmeService : IAcmeService
             channel.Writer.TryComplete();
         }
     }
+}
+
+/// <summary>
+/// Thread-safe store for http-01 tokens and their key authorizations, keyed by the
+/// ACME challenge token served under /.well-known/acme-challenge/&lt;token&gt;.
+/// </summary>
+public sealed class AcmeChallengeStore
+{
+    public const string BasePath = "/.well-known/acme-challenge/";
+
+    private readonly ConcurrentDictionary<string, string> _tokens = new(StringComparer.Ordinal);
+    private volatile bool _active;
+
+    public int Count => _tokens.Count;
+
+    /// <summary>True while a certificate request is in progress (HFS acmeOngoing).</summary>
+    public bool IsActive => _active;
+
+    public void SetActive(bool active) => _active = active;
+
+    public void Set(string token, string keyAuthorization)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(token);
+        ArgumentException.ThrowIfNullOrEmpty(keyAuthorization);
+        _tokens[token] = keyAuthorization;
+    }
+
+    public bool TryGet(string token, out string keyAuthorization) =>
+        _tokens.TryGetValue(token, out keyAuthorization!);
+
+    public bool Remove(string token) => _tokens.TryRemove(token, out _);
+
+    public void Clear() => _tokens.Clear();
+
+    /// <summary>
+    /// Pipeline hook serving /.well-known/acme-challenge/&lt;token&gt; during an ongoing
+    /// request. Runs before force_https so HTTP-01 validation works on port 80.
+    /// </summary>
+    public bool TryHandle(HttpContext context, HfsRequestState state)
+    {
+        ArgumentNullException.ThrowIfNull(context);
+        ArgumentNullException.ThrowIfNull(state);
+        if (!_active)
+            return false;
+        var rawPath = context.Request.Path.Value ?? "/";
+        if (!rawPath.StartsWith(BasePath, StringComparison.Ordinal))
+            return false;
+        var token = rawPath[BasePath.Length..];
+        if (token.Length == 0 || token.Contains('/') || token.Contains('\\'))
+            return false;
+        if (!HttpMethods.IsGet(context.Request.Method) && !HttpMethods.IsHead(context.Request.Method))
+            return false;
+        if (!_tokens.TryGetValue(token, out var keyAuthorization))
+            return false;
+
+        context.Response.StatusCode = StatusCodes.Status200OK;
+        context.Response.ContentType = "text/plain; charset=utf-8";
+        if (HttpMethods.IsGet(context.Request.Method))
+            context.Response.WriteAsync(keyAuthorization, Encoding.ASCII).GetAwaiter().GetResult();
+        state.SkipFilters = true;
+        return true;
+    }
+
+    /// <summary>Returns active tokens and key authorizations so logs can be redacted.</summary>
+    public IReadOnlyList<string> KnownSecrets()
+    {
+        var secrets = new List<string>(_tokens.Count * 2);
+        foreach (var (token, authorization) in _tokens)
+        {
+            secrets.Add(token);
+            secrets.Add(authorization);
+        }
+        return secrets;
+    }
+}
+
+/// <summary>
+/// No-network ACME service. Settings are persisted in HfsConfig; requests end in an
+/// explicit error status so the admin UI gets a stable, HFS-shaped failure.
+/// </summary>
+public sealed class PlaceholderAcmeService : IAcmeService
+{
+    public const string StatusEvent = AcmeStatusTracker.StatusEvent;
+
+    private readonly AcmeSettingsStore _settings;
+    private readonly AcmeStatusTracker _status;
+    private readonly TimeSpan _requestDelay;
+
+    public PlaceholderAcmeService(
+        HfsConfigService config,
+        EventBus events,
+        TimeSpan? requestDelay = null)
+    {
+        _settings = new AcmeSettingsStore(config ?? throw new ArgumentNullException(nameof(config)));
+        _status = new AcmeStatusTracker(events ?? throw new ArgumentNullException(nameof(events)));
+        _requestDelay = requestDelay is { } delay && delay >= TimeSpan.Zero
+            ? delay
+            : TimeSpan.FromMilliseconds(20);
+    }
+
+    public AcmeStatus Current => _status.Current;
+
+    public Task<AcmeSettings> GetSettingsAsync(CancellationToken cancellationToken = default) =>
+        Task.FromResult(_settings.Get());
+
+    public Task<AcmeSettings> SetSettingsAsync(
+        AcmeSettings settings,
+        CancellationToken cancellationToken = default) =>
+        Task.FromResult(_settings.Set(settings));
+
+    public AcmeRequest StartRequest(
+        string domain,
+        string? email,
+        IReadOnlyList<string> altNames,
+        CancellationToken cancellationToken = default)
+    {
+        var id = Current.Id + 1;
+        _status.Publish(new AcmeStatus(id, "running", "Starting certificate request", domain));
+        return new AcmeRequest(id, CompleteAsync(id, domain, altNames, cancellationToken));
+    }
+
+    public IAsyncEnumerable<AcmeStatus> SubscribeStatusAsync(
+        CancellationToken cancellationToken = default) =>
+        _status.SubscribeAsync(cancellationToken);
 
     private async Task<AcmeStatus> CompleteAsync(
         int id,
@@ -174,7 +305,7 @@ public sealed class PlaceholderAcmeService : IAcmeService
         try
         {
             await Task.Delay(_requestDelay, cancellationToken).ConfigureAwait(false);
-            var settings = await GetSettingsAsync(cancellationToken).ConfigureAwait(false);
+            var settings = _settings.Get();
             var wildcard = domain.StartsWith("*.", StringComparison.Ordinal)
                 || altNames.Any(name => name.StartsWith("*.", StringComparison.Ordinal));
             if (wildcard && settings.Challenge != "dns-01")
@@ -184,47 +315,15 @@ public sealed class PlaceholderAcmeService : IAcmeService
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             var cancelled = new AcmeStatus(id, "error", "Certificate request cancelled", domain);
-            Publish(cancelled);
+            _status.Publish(cancelled);
             return cancelled;
         }
         catch (Exception error)
         {
             var failed = new AcmeStatus(id, "error", error.Message, domain);
-            Publish(failed);
+            _status.Publish(failed);
             return failed;
         }
-    }
-
-    private void Publish(AcmeStatus status)
-    {
-        Volatile.Write(ref _status, status);
-        _events.Emit(StatusEvent, status);
-    }
-
-    private static AcmeDnsConfig ParseDns(JsonElement element)
-    {
-        var id = element.TryGetProperty("id", out var idElement) ? idElement.GetString() ?? "" : "";
-        var provider = element.TryGetProperty("provider", out var providerElement)
-            ? providerElement.GetString() ?? ""
-            : "";
-        var version = element.TryGetProperty("config_version", out var versionElement)
-            && versionElement.TryGetInt32(out var parsedVersion)
-            ? parsedVersion
-            : 0;
-        var credentials = new Dictionary<string, string>(StringComparer.Ordinal);
-        if (element.TryGetProperty("credentials", out var credentialsElement)
-            && credentialsElement.ValueKind == JsonValueKind.Object)
-        {
-            foreach (var property in credentialsElement.EnumerateObject())
-                credentials[property.Name] = property.Value.GetString() ?? "";
-        }
-        return new AcmeDnsConfig(id, provider, version, credentials);
-    }
-
-    private static JsonElement ToElement(JsonNode? node)
-    {
-        using var document = JsonDocument.Parse(node?.ToJsonString() ?? "null");
-        return document.RootElement.Clone();
     }
 }
 
@@ -255,6 +354,11 @@ public interface ICertificateStore
         string privateKeyPem,
         string? fileName,
         CancellationToken cancellationToken = default);
+
+    Task<CertificateSaveResult> SaveIssuedAsync(
+        string certPem,
+        string privateKeyPem,
+        CancellationToken cancellationToken = default);
 }
 
 /// <summary>
@@ -263,9 +367,13 @@ public interface ICertificateStore
 public sealed class FileCertificateStore : ICertificateStore
 {
     private readonly HfsConfigService _config;
+    private readonly string? _directory;
 
-    public FileCertificateStore(HfsConfigService config) =>
+    public FileCertificateStore(HfsConfigService config, string? directory = null)
+    {
         _config = config ?? throw new ArgumentNullException(nameof(config));
+        _directory = directory;
+    }
 
     public CertificateInfo? GetCurrent()
     {
@@ -308,6 +416,26 @@ public sealed class FileCertificateStore : ICertificateStore
 
         var certPath = fileName + ".cer";
         var keyPath = fileName + ".key";
+        await File.WriteAllTextAsync(keyPath, privateKeyPem, Encoding.ASCII, cancellationToken).ConfigureAwait(false);
+        await File.WriteAllTextAsync(certPath, certPem, Encoding.ASCII, cancellationToken).ConfigureAwait(false);
+        _config.SetValues(new Dictionary<string, JsonElement?>
+        {
+            ["cert"] = StringElement(certPath),
+            ["private_key"] = StringElement(keyPath),
+        });
+        return new CertificateSaveResult(certPem, privateKeyPem, new CertificatePaths(certPath, keyPath));
+    }
+
+    /// <summary>Stores an issued certificate as acme.cer/acme.key and activates it.</summary>
+    public async Task<CertificateSaveResult> SaveIssuedAsync(
+        string certPem,
+        string privateKeyPem,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(certPem);
+        ArgumentException.ThrowIfNullOrEmpty(privateKeyPem);
+        var certPath = _directory is null ? "acme.cer" : Path.Combine(_directory, "acme.cer");
+        var keyPath = _directory is null ? "acme.key" : Path.Combine(_directory, "acme.key");
         await File.WriteAllTextAsync(keyPath, privateKeyPem, Encoding.ASCII, cancellationToken).ConfigureAwait(false);
         await File.WriteAllTextAsync(certPath, certPem, Encoding.ASCII, cancellationToken).ConfigureAwait(false);
         _config.SetValues(new Dictionary<string, JsonElement?>

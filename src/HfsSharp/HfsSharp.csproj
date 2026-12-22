@@ -40,6 +40,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="HfsSharp.Tests" />
     <PackageReference Include="BLite" Version="5.4.0" />
     <!-- Provides Windows SDK import libraries for NativeAOT linking when the Windows SDK is not installed -->
     <PackageDownload Include="Microsoft.Windows.SDK.CPP.x64" Version="[10.0.26100.7705]" />

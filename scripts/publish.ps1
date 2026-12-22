@@ -8,6 +8,10 @@
     falls back to the import libraries restored from the NuGet package
     Microsoft.Windows.SDK.CPP.x64 (declared as PackageDownload in HfsSharp.csproj).
 
+    After publishing, the script rejects IL/AOT warnings, verifies --version against
+    HfsInfo.Version, asserts the output directory contains only hfs.exe, and writes a
+    sibling <output>.manifest.json with size, SHA256, version and host information.
+
 .PARAMETER Output
     Output directory. Defaults to <repo>/artifacts/publish/win-x64.
 
@@ -89,13 +93,19 @@ foreach ($p in $ExtraProperties) {
     $publishArgs += "-p:$p"
 }
 
-& dotnet @publishArgs
+$publishOutput = & dotnet @publishArgs 2>&1
+$publishOutput | ForEach-Object { Write-Host $_ }
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed (exit $LASTEXITCODE)"
 }
 
+$aotWarnings = @($publishOutput | Where-Object { "$_" -match '(?i)\bwarning IL\d+:' })
+if ($aotWarnings.Count -gt 0) {
+    throw "NativeAOT publish produced $($aotWarnings.Count) IL/AOT warning(s):`n$($aotWarnings -join "`n")"
+}
+
 $exe = Join-Path $Output 'hfs.exe'
-if (-not (Test-Path -LiteralPath $exe)) {
+if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
     throw "Expected executable not found: $exe"
 }
 
@@ -105,6 +115,45 @@ if (-not $ExtraProperties.Contains('KeepSymbols=true') -and (Test-Path -LiteralP
     Remove-Item -LiteralPath $pdb -Force
 }
 
-$sizeMB = [math]::Round((Get-Item -LiteralPath $exe).Length / 1MB, 2)
+$extraEntries = @(Get-ChildItem -LiteralPath $Output -Force | Where-Object { $_.Name -ne 'hfs.exe' })
+if ($extraEntries.Count -gt 0) {
+    $names = $extraEntries.Name -join ', '
+    throw "Single-file output constraint violated in $Output : $names"
+}
+
+$programFile = Join-Path $repoRoot 'src/HfsSharp/Program.cs'
+$programText = Get-Content -LiteralPath $programFile -Raw
+$versionMatch = [regex]::Match($programText, 'public\s+const\s+string\s+Version\s*=\s*"([^"]+)"')
+if (-not $versionMatch.Success) {
+    throw "Could not read HfsInfo.Version from $programFile"
+}
+$expectedVersion = $versionMatch.Groups[1].Value
+$actualVersion = (& $exe --version | Out-String).Trim()
+if ($actualVersion -ne $expectedVersion) {
+    throw "hfs.exe --version returned '$actualVersion', expected '$expectedVersion'"
+}
+
+$exeInfo = Get-Item -LiteralPath $exe
+$manifestPath = Join-Path (Split-Path -Parent $Output) ((Split-Path -Leaf $Output) + '.manifest.json')
+$manifest = [ordered]@{
+    generatedAt = [DateTimeOffset]::UtcNow.ToString('O')
+    runtime     = $Runtime
+    configuration = $Configuration
+    version     = $actualVersion
+    executable  = 'hfs.exe'
+    sizeBytes   = $exeInfo.Length
+    sizeMiB     = [math]::Round($exeInfo.Length / 1MB, 2)
+    sha256      = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+    files       = @('hfs.exe')
+    aotWarnings = 0
+    host        = [ordered]@{
+        os           = [System.Environment]::OSVersion.VersionString
+        architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
+        dotnetSdk    = (& dotnet --version).Trim()
+    }
+}
+$manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+
 Write-Host ''
-Write-Host "Done: $exe ($sizeMB MB)" -ForegroundColor Green
+Write-Host "Done: $exe ($($manifest.sizeMiB) MB, v$actualVersion, SHA256 $($manifest.sha256.Substring(0, 16))...)" -ForegroundColor Green
+Write-Host "Manifest: $manifestPath" -ForegroundColor Green

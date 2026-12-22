@@ -101,8 +101,8 @@
 
 | 入口 | 单文件 HTML | gzip 产物 |
 |---|---:|---:|
-| admin | 464.8 KB | 136.7 KB |
-| frontend | 464.2 KB | 162.6 KB |
+| admin | 736.1 KB | 216.6 KB |
+| frontend | 650.1 KB | 192.0 KB |
 
 gzip 产物取当前签入文件的实测值；单文件 HTML 列为早期构建记录，随前端改动会变化，以 [docs/performance.md](performance.md) 的最新基线为准。产物写入 `src/HfsSharp/WebUI/*.gz` 并由 `.csproj` 以 `EmbeddedResource` 内嵌；页面只含内联 favicon，无外链脚本、样式、字体或 CDN 请求。日常 `dotnet build` / `dotnet publish` 不依赖 Node。
 
@@ -113,7 +113,8 @@ gzip 产物取当前签入文件的实测值；单文件 HTML 列为早期构建
 - 运行时 NuGet 依赖只有 `BLite` 5.4.0；`Microsoft.Windows.SDK.CPP.x64` 仅作为 `PackageDownload` 提供 AOT 链接期导入库。
 - C# 源码中不存在 `child_process`、`node:`、`Process.Start(`、`Assembly.Load(`、`Activator.CreateInstance`、`Encoding.GetEncoding(`、`CodePagesEncodingProvider`、Jint/ClearScript 等动态脚本运行时调用。
 - 自动化测试：`tests/HfsSharp.Tests/AotAuditTests.cs` 固化依赖白名单、禁用 API 扫描、内嵌 WebUI 资源与单文件产物检查。
-- 发布命令：`pwsh scripts/publish.ps1`。实测无 AOT 警告，`artifacts/publish/win-x64/` 仅含 `hfs.exe`（当前约 16.7 MB，win-x64 NativeAOT 单文件；最新测量见 [docs/performance.md](performance.md)）。
+- 插件体系（任务 `7.3`）：插件通过 `src/HfsSharp/Plugins/` 编译进主程序，由 `PluginManifest.Register` 显式注册；`enable_plugins` / `suspend_plugins` 控制启用，配置/schema/翻译/静态资源/customHtml 全部为编译期数据。开发与 AOT 约束见 [docs/dev-plugins.md](dev-plugins.md)，示例插件 `ExamplePlugin` 默认禁用。
+- 发布命令：`pwsh scripts/publish.ps1`。实测无 AOT 警告，`artifacts/publish/win-x64/` 仅含 `hfs.exe`（当前约 17.81 MB，win-x64 NativeAOT 单文件；最新测量见 [docs/performance.md](performance.md)）。
 
 ## 7. 源模块 → 任务对照（覆盖 `src/` 全部服务端文件）
 

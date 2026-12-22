@@ -141,6 +141,19 @@ public class EmbeddedGuiFilesTests
     }
 
     [Fact]
+    public async Task Bootstrap_Exposes_Plugin_Config_With_Frontend_Defaults()
+    {
+        await using var f = await PageFixture.CreateAsync(config =>
+            config.SetValue("plugins_config", Json("{\"download-counter\":{},\"list-uploader\":{\"display\":\"user\"}}")));
+
+        var response = await f.Pipeline.Client.GetAsync("/~/frontend/");
+        var bootstrap = ExtractBootstrap(await ReadBodyAsync(response));
+        var plugins = bootstrap["plugins"]!.AsObject();
+        Assert.Equal("menu", plugins["download-counter"]!["where"]!.GetValue<string>());
+        Assert.Equal("user", plugins["list-uploader"]!["display"]!.GetValue<string>());
+    }
+
+    [Fact]
     public async Task Gzip_Identity_Etag_304_And_Head_Are_Supported()
     {
         await using var f = await PageFixture.CreateAsync();

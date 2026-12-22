@@ -1,6 +1,11 @@
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
+using HfsSharp.Config;
+using HfsSharp.Foundation;
 using HfsSharp.Http;
+using HfsSharp.Plugins;
+using HfsSharp.Storage;
 using Microsoft.AspNetCore.Http;
 using Xunit;
 
@@ -66,9 +71,8 @@ public sealed class AdminPluginApiTests
         Assert.False(json!["enabled"]!.GetValue<bool>());
         Assert.Equal(PluginServiceMessages.Disabled, json["message"]!.GetValue<string>());
         Assert.Equal(0, json["installed"]!.GetValue<int>());
-        Assert.Equal(0, json["updates"]!.GetValue<int>());
 
-        foreach (var name in new[] { "get_plugins", "get_plugin_updates", "get_online_plugins" })
+        foreach (var name in new[] { "get_plugins" })
         {
             var (listStatus, listJson, _) = await CallAsync(name, new JsonObject(), "GET");
             Assert.Equal(HfsUris.HttpOk, listStatus);
@@ -100,9 +104,6 @@ public sealed class AdminPluginApiTests
             ("start_plugin", new JsonObject { ["id"] = "demo" }),
             ("stop_plugin", new JsonObject { ["id"] = "demo" }),
             ("set_plugin", new JsonObject { ["id"] = "demo", ["enabled"] = true }),
-            ("download_plugin", new JsonObject { ["id"] = "demo" }),
-            ("update_plugin", new JsonObject { ["id"] = "demo" }),
-            ("uninstall_plugin", new JsonObject { ["id"] = "demo" }),
         };
         foreach (var (api, parameters) in mutations)
         {
@@ -114,22 +115,42 @@ public sealed class AdminPluginApiTests
         var (missingId, _, _) = await CallAsync("start_plugin", new JsonObject());
         Assert.Equal(HfsUris.HttpBadRequest, missingId);
 
-        var (badText, _, _) = await CallAsync("get_online_plugins", new JsonObject { ["text"] = 5 }, "GET");
-        Assert.Equal(HfsUris.HttpBadRequest, badText);
-
         var (badEnabled, _, _) = await CallAsync("set_plugin", new JsonObject
         {
             ["id"] = "demo",
             ["enabled"] = "yes",
         });
         Assert.Equal(HfsUris.HttpBadRequest, badEnabled);
+    }
 
-        var (badBranch, _, _) = await CallAsync("download_plugin", new JsonObject
+    [Fact]
+    public async Task Online_Plugin_Apis_Are_Not_Registered()
+    {
+        foreach (var name in new[]
+                 {
+                     "get_plugin_updates", "get_online_plugins",
+                     "download_plugin", "update_plugin", "uninstall_plugin",
+                 })
         {
-            ["id"] = "demo",
-            ["branch"] = 5,
-        });
-        Assert.Equal(HfsUris.HttpBadRequest, badBranch);
+            var (status, _, _) = await CallAsync(name, new JsonObject { ["id"] = "demo" });
+            Assert.Equal(HfsUris.HttpBadRequest, status);
+        }
+    }
+
+    [Fact]
+    public void BuiltIn_Plugin_Ids_Map_To_Enable_Plugins()
+    {
+        Assert.Equal("antibrute", AntiBrutePlugin.Id);
+        Assert.Equal("download-counter", DownloadCounterPlugin.Id);
+        Assert.Equal("list-uploader", ListUploaderPlugin.Id);
+
+        var config = new HfsConfig
+        {
+            EnablePlugins = [AntiBrutePlugin.Id, DownloadCounterPlugin.Id, ListUploaderPlugin.Id],
+        };
+        foreach (var id in config.EnablePlugins)
+            Assert.True(PluginManifestPolicy.IsEnabled(config, id));
+        Assert.False(PluginManifestPolicy.IsEnabled(config, "unknown"));
     }
 
     [Fact]
@@ -138,10 +159,8 @@ public sealed class AdminPluginApiTests
         var demo = () => new JsonObject { ["id"] = "demo", ["started"] = null };
         Use(new FakePluginService
         {
-            Status = new PluginStatusInfo(true, "", 1, 0),
+            Status = new PluginStatusInfo(true, "", 1),
             Installed = () => [demo()],
-            Updates = () => [new JsonObject { ["id"] = "demo", ["installedVersion"] = "1.0" }],
-            Online = text => [new JsonObject { ["id"] = "repo", ["text"] = text ?? "" }],
             Log = id => [new JsonObject { ["id"] = "log-1", ["msg"] = "hello " + id }],
             Details = id => new JsonObject
             {
@@ -186,12 +205,85 @@ public sealed class AdminPluginApiTests
         Assert.True(json!["possible"]!.GetValue<bool>());
     }
 
+    private static JsonElement Json(string raw) => JsonDocument.Parse(raw).RootElement.Clone();
+
+    private sealed class TestPlugin : PluginBase
+    {
+        public TestPlugin(PluginMetadata metadata) => Metadata = metadata;
+        public override PluginMetadata Metadata { get; }
+        public override Task InitializeAsync(PluginContext context, CancellationToken cancellationToken = default) =>
+            Task.CompletedTask;
+    }
+
+    [Fact]
+    public async Task SetPlugin_Persists_Config_And_Enablement()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "hfs-plugin-api-tests-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        using var store = new HfsStore(Path.Combine(dir, "hfs.blite"));
+        try
+        {
+            var id = "test.plugin." + Guid.NewGuid().ToString("N");
+            var metadata = new PluginMetadata(id, "Test", "1.0.0");
+            var registration = PluginManifest.Register(metadata, () => new TestPlugin(metadata));
+            var config = new HfsConfigService(store);
+            config.SetValue("enable_plugins", Json("[]"));
+            var context = new PluginContext(() => config.Current, new EventBus(), _ => { });
+            await using var host = new PluginHost(context, [registration]);
+            await host.StartAsync();
+
+            var api = new ApiDispatcher
+            {
+                AdminAccess = (_, _) => true,
+                AdminPossible = () => true,
+            };
+            new AdminPluginApi(new PlaceholderPluginService(), host, config).Register(api);
+
+            var http = new DefaultHttpContext();
+            http.Request.Method = "POST";
+            http.Request.Path = "/~/api/set_plugin";
+            http.Request.Host = new HostString("example.com");
+            http.Request.Headers["x-hfs-anti-csrf"] = "1";
+            http.Response.Body = new MemoryStream();
+            var parameters = new JsonObject
+            {
+                ["id"] = id,
+                ["enabled"] = true,
+                ["config"] = new JsonObject { ["mode"] = "on" },
+            };
+            var state = new HfsRequestState
+            {
+                Context = http,
+                ClientIp = "192.0.2.10",
+                Host = "example.com",
+                Path = "/",
+                OriginalPath = "/",
+                Params = parameters,
+                Query = new JsonObject(),
+                GetOrHead = true,
+            };
+            http.Items[HfsRequestState.ItemKey] = state;
+
+            await api.DispatchAsync(http, state, "set_plugin");
+
+            Assert.Equal(HfsUris.HttpOk, http.Response.StatusCode);
+            Assert.Contains(id, config.Current.EnablePlugins);
+            Assert.Equal("on", config.Current.PluginsConfig[id].GetProperty("mode").GetString());
+            Assert.Equal(
+                PluginLifecycleState.Running,
+                Assert.Single(host.Statuses, item => item.Metadata.Id == id).State);
+        }
+        finally
+        {
+            store.Dispose();
+            try { Directory.Delete(dir, recursive: true); } catch { }
+        }
+    }
+
     private sealed class FakePluginService : IPluginService
     {
-        public PluginStatusInfo Status { get; set; } = new(false, PluginServiceMessages.Disabled, 0, 0);
+        public PluginStatusInfo Status { get; set; } = new(false, PluginServiceMessages.Disabled, 0);
         public Func<IReadOnlyList<JsonObject>> Installed { get; set; } = () => [];
-        public Func<IReadOnlyList<JsonObject>> Updates { get; set; } = () => [];
-        public Func<string?, IReadOnlyList<JsonObject>> Online { get; set; } = _ => [];
         public Func<string, IReadOnlyList<JsonObject>> Log { get; set; } = _ => [];
         public Func<string, JsonObject> Details { get; set; } = id => new JsonObject { ["id"] = id };
         public Func<string, CancellationToken, Task<JsonObject>> Start { get; set; } =
@@ -200,27 +292,14 @@ public sealed class AdminPluginApiTests
             (id, _) => Task.FromResult(new JsonObject { ["id"] = id });
         public Func<string, bool?, JsonObject?, CancellationToken, Task<JsonObject>> Set { get; set; } =
             (id, _, _, _) => Task.FromResult(new JsonObject { ["id"] = id });
-        public Func<string, string?, bool, CancellationToken, Task<JsonObject>> Download { get; set; } =
-            (id, _, _, _) => Task.FromResult(new JsonObject { ["id"] = id });
-        public Func<string, CancellationToken, Task<JsonObject>> Update { get; set; } =
-            (id, _) => Task.FromResult(new JsonObject { ["id"] = id });
-        public Func<string, bool, CancellationToken, Task<JsonObject>> Uninstall { get; set; } =
-            (id, _, _) => Task.FromResult(new JsonObject { ["id"] = id });
 
         public PluginStatusInfo GetStatus() => Status;
         public IReadOnlyList<JsonObject> ListInstalled() => Installed();
-        public IReadOnlyList<JsonObject> ListUpdates() => Updates();
-        public IReadOnlyList<JsonObject> ListOnline(string? text) => Online(text);
         public IReadOnlyList<JsonObject> GetLog(string id) => Log(id);
         public JsonObject GetPlugin(string id) => Details(id);
         public Task<JsonObject> StartAsync(string id, CancellationToken cancellationToken = default) => Start(id, cancellationToken);
         public Task<JsonObject> StopAsync(string id, CancellationToken cancellationToken = default) => Stop(id, cancellationToken);
         public Task<JsonObject> SetAsync(string id, bool? enabled, JsonObject? config, CancellationToken cancellationToken = default) =>
             Set(id, enabled, config, cancellationToken);
-        public Task<JsonObject> DownloadAsync(string id, string? branch, bool stop, CancellationToken cancellationToken = default) =>
-            Download(id, branch, stop, cancellationToken);
-        public Task<JsonObject> UpdateAsync(string id, CancellationToken cancellationToken = default) => Update(id, cancellationToken);
-        public Task<JsonObject> UninstallAsync(string id, bool deleteConfig, CancellationToken cancellationToken = default) =>
-            Uninstall(id, deleteConfig, cancellationToken);
     }
 }

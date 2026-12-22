@@ -1,3 +1,4 @@
+using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -37,6 +38,15 @@ public sealed class AdminSystemApiTests : IDisposable
         var configApi = new AdminConfigApi(_config, _store.DatabasePath, () => _customHtml.GetText());
         configApi.Register(_api);
         _system = new AdminSystemApi(_config, _accounts, _store.DatabasePath, _customHtml);
+        _system.ServerStatus.Interfaces = () =>
+        [
+            new NetworkInterfaceAddress("lo", IPAddress.Loopback, true),
+            new NetworkInterfaceAddress("Ethernet", IPAddress.Parse("192.168.1.10"), false),
+            new NetworkInterfaceAddress("vEthernet (WSL)", IPAddress.Parse("172.20.0.1"), false),
+            new NetworkInterfaceAddress("Ethernet", IPAddress.Parse("169.254.10.2"), false),
+            new NetworkInterfaceAddress("Ethernet", IPAddress.Parse("2001:db8::1"), false),
+            new NetworkInterfaceAddress("Ethernet", IPAddress.Parse("fe80::1"), false),
+        ];
         _system.Register(_api);
     }
 
@@ -141,7 +151,10 @@ public sealed class AdminSystemApiTests : IDisposable
         Assert.Equal(13.73, payload["apiVersion"]!.GetValue<double>());
         Assert.Equal(1, payload["compatibleApiVersion"]!.GetValue<int>());
         Assert.Equal("win32", payload["platform"]!.GetValue<string>());
-        Assert.Equal("http://127.0.0.1:8080", payload["urls"]!["http"]![0]!.GetValue<string>());
+        Assert.Equal("http://192.168.1.10:8080", payload["urls"]!["http"]![0]!.GetValue<string>());
+        Assert.Equal("http://[2001:db8::1]:8080", payload["urls"]!["http"]![1]!.GetValue<string>());
+        Assert.Equal("192.168.1.10", payload["ips"]![0]!.GetValue<string>());
+        Assert.Equal("http://192.168.1.10:8080", payload["baseUrl"]!.GetValue<string>());
         Assert.Equal(8080, payload["http"]!["port"]!.GetValue<int>());
         Assert.True(payload["anyAccountCanLoginAdmin"]!.GetValue<bool>());
         Assert.False(payload["updatePossible"]!.GetValue<bool>());
@@ -158,5 +171,20 @@ public sealed class AdminSystemApiTests : IDisposable
         var (updateStatus, update, _) = await CallAsync("update", Obj("{\"tag\":\"v1\"}"));
         Assert.Equal(HfsUris.HttpOk, updateStatus);
         Assert.Empty(update!.AsObject());
+    }
+
+    [Fact]
+    public async Task GetStatus_Exposes_Certificate_Error()
+    {
+        _system.PortStatus = () => new ConfigPortStatus(
+            false, false, 8080, 8443, "bad private key");
+
+        var (status, json, _) = await CallAsync("get_status", new JsonObject(), "GET");
+        Assert.Equal(HfsUris.HttpOk, status);
+        Assert.Equal("bad private key", json!["certificateError"]!.GetValue<string>());
+
+        _system.PortStatus = () => new ConfigPortStatus(true, true, 8080, 8443);
+        var (_, clean, _) = await CallAsync("get_status", new JsonObject(), "GET");
+        Assert.Null(clean!["certificateError"]);
     }
 }

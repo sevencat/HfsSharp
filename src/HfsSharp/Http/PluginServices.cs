@@ -2,7 +2,7 @@ using System.Text.Json.Nodes;
 
 namespace HfsSharp.Http;
 
-/// <summary>Stable messages used by the no-plugin placeholder build.</summary>
+/// <summary>Stable messages used by the legacy plugin API placeholder.</summary>
 public static class PluginServiceMessages
 {
     public const string Disabled = "plugins are not enabled in this build";
@@ -14,21 +14,18 @@ public sealed class PluginDisabledException : Exception
     public PluginDisabledException() : base(PluginServiceMessages.Disabled) { }
 }
 
-public sealed record PluginStatusInfo(bool Enabled, string Message, int Installed, int Updates);
+public sealed record PluginStatusInfo(bool Enabled, string Message, int Installed);
 
 /// <summary>
-/// Replacement point for the future C# plugin system. The default implementation
-/// exposes a stable disabled state and empty collections, with no runtime or I/O.
+/// Legacy /~/api plugin surface. Runtime plugins are compiled into the assembly
+/// through <c>PluginManifest</c>; there is no plugin directory, Node.js loader or
+/// online repository. The default implementation exposes empty local collections.
 /// </summary>
 public interface IPluginService
 {
     PluginStatusInfo GetStatus();
 
     IReadOnlyList<JsonObject> ListInstalled();
-
-    IReadOnlyList<JsonObject> ListUpdates();
-
-    IReadOnlyList<JsonObject> ListOnline(string? text);
 
     IReadOnlyList<JsonObject> GetLog(string id);
 
@@ -43,35 +40,19 @@ public interface IPluginService
         bool? enabled,
         JsonObject? config,
         CancellationToken cancellationToken = default);
-
-    Task<JsonObject> DownloadAsync(
-        string id,
-        string? branch,
-        bool stop,
-        CancellationToken cancellationToken = default);
-
-    Task<JsonObject> UpdateAsync(string id, CancellationToken cancellationToken = default);
-
-    Task<JsonObject> UninstallAsync(
-        string id,
-        bool deleteConfig,
-        CancellationToken cancellationToken = default);
 }
 
 /// <summary>
-/// No-network plugin placeholder. Lists are empty; mutations report a stable
-/// "plugins are not enabled" error instead of failing with 500.
+/// Compatibility placeholder for the legacy plugin API. Local lists are empty;
+/// mutations report a stable "plugins are not enabled" error instead of failing
+/// with 500.
 /// </summary>
 public sealed class PlaceholderPluginService : IPluginService
 {
     public PluginStatusInfo GetStatus() =>
-        new(false, PluginServiceMessages.Disabled, 0, 0);
+        new(false, PluginServiceMessages.Disabled, 0);
 
     public IReadOnlyList<JsonObject> ListInstalled() => [];
-
-    public IReadOnlyList<JsonObject> ListUpdates() => [];
-
-    public IReadOnlyList<JsonObject> ListOnline(string? text) => [];
 
     public IReadOnlyList<JsonObject> GetLog(string id) => [];
 
@@ -92,22 +73,6 @@ public sealed class PlaceholderPluginService : IPluginService
         string id,
         bool? enabled,
         JsonObject? config,
-        CancellationToken cancellationToken = default) =>
-        Task.FromException<JsonObject>(new PluginDisabledException());
-
-    public Task<JsonObject> DownloadAsync(
-        string id,
-        string? branch,
-        bool stop,
-        CancellationToken cancellationToken = default) =>
-        Task.FromException<JsonObject>(new PluginDisabledException());
-
-    public Task<JsonObject> UpdateAsync(string id, CancellationToken cancellationToken = default) =>
-        Task.FromException<JsonObject>(new PluginDisabledException());
-
-    public Task<JsonObject> UninstallAsync(
-        string id,
-        bool deleteConfig,
         CancellationToken cancellationToken = default) =>
         Task.FromException<JsonObject>(new PluginDisabledException());
 }

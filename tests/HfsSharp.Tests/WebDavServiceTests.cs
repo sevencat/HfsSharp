@@ -20,6 +20,9 @@ public sealed class WebDavServiceTests : IDisposable
     private readonly AccountService _accounts;
     private readonly FileDownloadService _downloads;
     private readonly FileBrowserService _browser;
+    private readonly EventBus _events = new();
+    private readonly UploadService _uploads;
+    private readonly FileOpsService _fileOps;
     private readonly WebDavService _webDav;
 
     public WebDavServiceTests()
@@ -30,10 +33,12 @@ public sealed class WebDavServiceTests : IDisposable
         Directory.CreateDirectory(Path.Combine(_dir, "sub"));
         _store = new HfsStore(Path.Combine(_dir, "hfs.blite"));
         _config = new HfsConfigService(_store);
-        _accounts = new AccountService(_config, new EventBus());
+        _accounts = new AccountService(_config, _events);
         _downloads = new FileDownloadService(_config, _accounts);
         _browser = new FileBrowserService(_config, _accounts, _downloads.Coordinator);
-        _webDav = new WebDavService(_config, _accounts, _browser);
+        _uploads = new UploadService(_config, _accounts, _store, _events);
+        _fileOps = new FileOpsService(_config, _accounts, _store, _events);
+        _webDav = new WebDavService(_config, _accounts, _browser, _uploads, _fileOps);
         SetVfs(true);
         // Existing behavioural tests exercise anonymous WebDAV access.
         _config.SetValue("force_webdav_login", Json("false"));
@@ -581,5 +586,43 @@ public sealed class WebDavServiceTests : IDisposable
         var denied = await fixture.Http.SendAsync(challenged);
         Assert.Equal(HfsUris.HttpUnauthorized, (int)denied.StatusCode);
         Assert.Equal(HfsUris.BasicAuthenticateHeader, denied.Headers.WwwAuthenticate.ToString());
+    }
+
+    [Fact]
+    public async Task WebDav_Put_Goes_Through_Upload_Service()
+    {
+        var started = new List<UploadEventArgs>();
+        _events.On<UploadEventArgs>("uploadStart", e => started.Add(e));
+
+        var result = await CallAsync("PUT", "/webdav-put.txt", "content");
+
+        Assert.True(result.Handled);
+        Assert.Equal(HfsUris.HttpCreated, result.Status);
+        Assert.Equal("content", File.ReadAllText(Path.Combine(_dir, "webdav-put.txt")));
+        Assert.True(_uploads.GetUploadMeta("/webdav-put.txt")?.Completed);
+        Assert.Single(started);
+    }
+
+    [Fact]
+    public async Task WebDav_Delete_Goes_Through_Shared_Delete_And_Emits_Event()
+    {
+        var source = Path.Combine(_dir, "a.txt");
+        _store.Set(HfsKeys.UploadOwner("/a.txt"), new UploadOwner(null, "s", "127.0.0.1",
+            DateTimeOffset.UtcNow, null, null), HfsJsonContext.Default.UploadOwner);
+        _store.Set(HfsKeys.FileAttr("/a.txt:uploader"),
+            new UploadMeta(null, "127.0.0.1", true, true), HfsJsonContext.Default.UploadMeta);
+        DescriptIon.Set(source, "comment", DescriptIon.ResolveEncoding(_config.Current.DescriptIonEncoding));
+        var deleted = new List<DeleteEventArgs>();
+        _events.On<DeleteEventArgs>("deleting", e => deleted.Add(e));
+
+        var result = await CallAsync("DELETE", "/a.txt");
+
+        Assert.True(result.Handled);
+        Assert.Equal(HfsUris.HttpNoContent, result.Status);
+        Assert.False(File.Exists(source));
+        Assert.Null(_fileOps.GetUploadOwner("/a.txt"));
+        Assert.Null(_uploads.GetUploadMeta("/a.txt"));
+        Assert.Null(_fileOps.GetComment(source, _config.Current));
+        Assert.Equal(source, Assert.Single(deleted).Node.Source);
     }
 }

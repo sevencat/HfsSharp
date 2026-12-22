@@ -15,17 +15,20 @@ public sealed class AdminNetApi
     private readonly IDomainCheckService _domains;
     private readonly ISelfCheckService _selfCheck;
     private readonly IDynamicDnsService _ddns;
+    private readonly OutboundProxyService? _outbound;
 
     public AdminNetApi(
         INatService nat,
         IDomainCheckService domains,
         ISelfCheckService selfCheck,
-        IDynamicDnsService ddns)
+        IDynamicDnsService ddns,
+        OutboundProxyService? outbound = null)
     {
         _nat = nat ?? throw new ArgumentNullException(nameof(nat));
         _domains = domains ?? throw new ArgumentNullException(nameof(domains));
         _selfCheck = selfCheck ?? throw new ArgumentNullException(nameof(selfCheck));
         _ddns = ddns ?? throw new ArgumentNullException(nameof(ddns));
+        _outbound = outbound;
     }
 
     public void Register(ApiDispatcher api)
@@ -36,6 +39,8 @@ public sealed class AdminNetApi
         api.RegisterAdminJson("check_domain", CheckDomainAsync);
         api.RegisterAdminJson("map_port", MapPortAsync);
         api.RegisterAdminJson("self_check", SelfCheckAsync);
+        api.RegisterAdminJson("get_outbound_proxy", GetOutboundProxyAsync);
+        api.RegisterAdminJson("test_outbound_proxy", TestOutboundProxyAsync);
         api.RegisterEventStream("get_dynamic_dns_error",
             (context, _, _) => GetDynamicDnsErrorAsync(context.RequestAborted),
             admin: true);
@@ -129,6 +134,49 @@ public sealed class AdminNetApi
         foreach (var item in results)
             array.Add((JsonNode?)ToJson(item));
         return array;
+    }
+
+    private Task<JsonNode?> GetOutboundProxyAsync(
+        HttpContext context,
+        HfsRequestState state,
+        JsonObject parameters)
+    {
+        if (_outbound is null)
+            throw new ApiException(HfsUris.HttpServiceUnavailable, "outbound proxy diagnostics unavailable");
+        var d = _outbound.GetDiagnostics();
+        return Task.FromResult<JsonNode?>(new JsonObject
+        {
+            ["proxy"] = d.Proxy,
+            ["proxyHost"] = d.ProxyHost,
+            ["proxyScheme"] = d.ProxyScheme,
+            ["proxyConfigured"] = d.ProxyConfigured,
+            ["proxyValid"] = d.ProxyValid,
+            ["proxyError"] = d.ProxyError,
+            ["outboundInterface"] = d.OutboundInterface,
+            ["interfaceValid"] = d.InterfaceValid,
+            ["interfaceError"] = d.InterfaceError,
+            ["fromWindows"] = d.FromWindows,
+        });
+    }
+
+    private async Task<JsonNode?> TestOutboundProxyAsync(
+        HttpContext context,
+        HfsRequestState state,
+        JsonObject parameters)
+    {
+        if (_outbound is null)
+            throw new ApiException(HfsUris.HttpServiceUnavailable, "outbound proxy diagnostics unavailable");
+        ApiParams.AssertTypes(parameters, "string_undefined", "url");
+        var url = NullIfEmpty(ApiParams.String(parameters, "url"));
+        var result = await _outbound.TestAsync(url, context.RequestAborted).ConfigureAwait(false);
+        return new JsonObject
+        {
+            ["success"] = result.Success,
+            ["url"] = result.Url,
+            ["status"] = result.StatusCode,
+            ["elapsedMs"] = result.ElapsedMs,
+            ["error"] = result.Error,
+        };
     }
 
     private async IAsyncEnumerable<JsonObject> GetDynamicDnsErrorAsync(

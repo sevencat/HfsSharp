@@ -1,7 +1,5 @@
 using System.Diagnostics;
 using System.Globalization;
-using System.Net;
-using System.Net.Sockets;
 using System.Text.Json.Nodes;
 using HfsSharp.Accounts;
 using HfsSharp.Config;
@@ -48,12 +46,15 @@ public sealed class AdminSystemApi
     public Func<ConfigPortStatus> PortStatus { get; set; }
     public Func<IReadOnlyList<string>> Addresses { get; set; } = () => [];
     public IUpdateAdapter Updates { get; set; } = new NoopUpdateAdapter();
+    public AcmeRenewalService? Renewal { get; set; }
+    public ServerStatusService ServerStatus { get; }
 
     public AdminSystemApi(
         HfsConfigService config,
         AccountService accounts,
         string configPath,
-        CustomHtmlService customHtml)
+        CustomHtmlService customHtml,
+        ServerStatusService? serverStatus = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _accounts = accounts ?? throw new ArgumentNullException(nameof(accounts));
@@ -61,6 +62,7 @@ public sealed class AdminSystemApi
         _configPath = Path.GetFullPath(configPath);
         _customHtml = customHtml ?? throw new ArgumentNullException(nameof(customHtml));
         PortStatus = () => new ConfigPortStatus(false, false, config.Current.Port, config.Current.HttpsPort);
+        ServerStatus = serverStatus ?? new ServerStatusService(config, () => PortStatus());
     }
 
     public void Register(ApiDispatcher api)
@@ -111,28 +113,10 @@ public sealed class AdminSystemApi
     {
         var cfg = _config.Current;
         var ports = PortStatus().ToJson(cfg);
-        var urls = new JsonObject
-        {
-            ["http"] = new JsonArray(),
-            ["https"] = new JsonArray(),
-        };
-        string? firstHttp = null;
-        foreach (var address in Addresses())
-        {
-            if (!Uri.TryCreate(address, UriKind.Absolute, out var uri))
-                continue;
-            if (string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase))
-            {
-                urls["http"]!.AsArray().Add((JsonNode?)uri.GetLeftPart(UriPartial.Authority));
-                firstHttp ??= uri.GetLeftPart(UriPartial.Authority);
-            }
-            else if (string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-            {
-                urls["https"]!.AsArray().Add((JsonNode?)uri.GetLeftPart(UriPartial.Authority));
-            }
-        }
+        var status = ServerStatus.GetStatus();
+        var urls = ServerStatus.GetUrls(status);
         var ips = new JsonArray();
-        foreach (var ip in GetLocalIps())
+        foreach (var ip in ServerStatus.GetIps(includeExternal: false))
             ips.Add((JsonNode?)JsonValue.Create(ip));
         var roots = new JsonObject();
         foreach (var (mask, source) in cfg.Roots)
@@ -146,15 +130,16 @@ public sealed class AdminSystemApi
             ["version"] = HfsInfo.Version,
             ["apiVersion"] = 13.73,
             ["compatibleApiVersion"] = 1,
-            ["http"] = ports["http"]?.DeepClone(),
-            ["https"] = ports["https"]?.DeepClone(),
+            ["http"] = status.Http.ToJson(),
+            ["https"] = status.Https.ToJson(),
+            ["certificateError"] = ports["certificateError"]?.DeepClone(),
             ["platform"] = PlatformName(),
             ["cwd"] = Directory.GetCurrentDirectory(),
             ["configFile"] = _configPath,
             ["urls"] = urls,
             ["ips"] = ips,
             ["connectionAddress"] = state.ClientIp,
-            ["baseUrl"] = string.IsNullOrEmpty(cfg.BaseUrl) ? firstHttp ?? "" : cfg.BaseUrl,
+            ["baseUrl"] = ServerStatus.GetBaseUrlOrDefault(status),
             ["roots"] = roots,
             ["anyAccountCanLoginAdmin"] = _accounts.AnyAccountCanLoginAdmin(),
             ["updatePossible"] = false,
@@ -164,7 +149,7 @@ public sealed class AdminSystemApi
             ["proxyDetected"] = state.WhenProxyDetected is not null,
             ["cloudflareDetected"] = false,
             ["ram"] = process.WorkingSet64,
-            ["acmeRenewError"] = null,
+            ["acmeRenewError"] = Renewal?.Error,
             ["blacklistedInstalledPlugins"] = new JsonArray(),
             ["frpDetected"] = false,
         });
@@ -184,28 +169,6 @@ public sealed class AdminSystemApi
 
     private static Task<JsonNode?> WaitProjectInfoAsync(HttpContext context, HfsRequestState state, JsonObject p) =>
         Task.FromResult<JsonNode?>(new JsonObject());
-
-    private static IReadOnlyList<string> GetLocalIps()
-    {
-        var result = new List<string>();
-        try
-        {
-            foreach (var address in Dns.GetHostAddresses(Dns.GetHostName()))
-            {
-                if (IPAddress.IsLoopback(address)
-                    || address.AddressFamily is not (AddressFamily.InterNetwork or AddressFamily.InterNetworkV6))
-                    continue;
-                var text = address.ToString();
-                if (!result.Contains(text, StringComparer.Ordinal))
-                    result.Add(text);
-            }
-        }
-        catch
-        {
-            // Host lookup is best-effort; an empty list is a valid status payload.
-        }
-        return result;
-    }
 
     private static string PlatformName() =>
         OperatingSystem.IsWindows() ? "win32"

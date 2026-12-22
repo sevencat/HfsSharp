@@ -204,6 +204,29 @@ public class SecurityTests
     }
 
     [Fact]
+    public async Task Anti_Brute_Is_Inactive_When_Plugin_Is_Disabled()
+    {
+        using var f = Fixture.Create();
+        f.Config.SetValue("enable_plugins", Json("[]"));
+        f.Config.SetValue("plugins_config", Json("{\"antibrute\":{\"increment\":0.02,\"max\":0.05,\"blockAfter\":1}}"));
+        Assert.False(f.Security.AntiBrute.Enabled);
+
+        var ctx = NewContext("203.0.113.78");
+        var state = NewState(ctx, "203.0.113.78", "nobody");
+        var args = new AuthEventArgs { Ctx = ctx, State = state, Username = "nobody", Via = "api" };
+
+        f.Events.Emit("failedLogin", args);
+        var sw = Stopwatch.StartNew();
+        var result = await f.Events.EmitAsync("attemptingLogin", args);
+        sw.Stop();
+
+        Assert.False(result.IsDefaultPrevented);
+        Assert.True(sw.ElapsedMilliseconds < 10, $"Disabled plugin delayed login by {sw.ElapsedMilliseconds} ms");
+        Assert.False(ctx.Response.Headers.ContainsKey("x-anti-brute-force"));
+        Assert.DoesNotContain(f.Security.Blocks.Rules, x => x.Comment == "From antibrute plugin");
+    }
+
+    [Fact]
     public void Connection_Monitor_Lists_And_Disconnects()
     {
         using var f = Fixture.Create();

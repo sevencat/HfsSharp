@@ -40,6 +40,11 @@ public sealed class PipelineHooks
     public Func<HttpContext, HfsRequestState, Task>? Throttler { get; set; }
     /// <summary>Returns true when the request has been handled by a plugin.</summary>
     public Func<HttpContext, HfsRequestState, Task<bool>>? Plugins { get; set; }
+    /// <summary>
+    /// Ordered plugin middleware/route pipeline. The hook receives the continuation
+    /// for core handlers and is responsible for invoking it when no plugin handles the request.
+    /// </summary>
+    public Func<HttpContext, HfsRequestState, Func<Task>, CancellationToken, Task>? PluginPipeline { get; set; }
     /// <summary>Returns true when an admin session can access the admin panel (ctxAdminAccess).</summary>
     public Func<HttpContext, HfsRequestState, bool>? AdminAccess { get; set; }
     /// <summary>Serves server-rendered basic pages before the SPA shell. Returns true when handled.</summary>
@@ -143,7 +148,7 @@ public sealed class HfsPipeline
 
         try
         {
-            // 1-3. session / selfCheck / acme (placeholders, phases 2 and 5)
+            // 1-3. session / selfCheck / acme
             if (_hooks.Session is not null && _hooks.Session(context, state))
                 return;
             if (_hooks.SelfCheck is not null && _hooks.SelfCheck(context, state))
@@ -256,9 +261,23 @@ public sealed class HfsPipeline
             await _hooks.Throttler(context, state).ConfigureAwait(false);
 
         // 16. pluginsMiddleware
+        if (_hooks.PluginPipeline is not null)
+        {
+            await _hooks.PluginPipeline(
+                context,
+                state,
+                () => RunAfterPluginsAsync(context, state, cfg),
+                context.RequestAborted).ConfigureAwait(false);
+            return;
+        }
         if (_hooks.Plugins is not null && await _hooks.Plugins(context, state).ConfigureAwait(false))
             return;
 
+        await RunAfterPluginsAsync(context, state, cfg).ConfigureAwait(false);
+    }
+
+    private async Task RunAfterPluginsAsync(HttpContext context, HfsRequestState state, HfsConfig cfg)
+    {
         // 17. mount(API_URI, apiMiddleware)
         if (state.Path.StartsWith(HfsUris.ApiUri, StringComparison.Ordinal))
         {

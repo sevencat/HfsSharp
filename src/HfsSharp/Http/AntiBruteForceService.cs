@@ -3,6 +3,7 @@ using System.Text.Json;
 using HfsSharp.Accounts;
 using HfsSharp.Config;
 using HfsSharp.Foundation;
+using HfsSharp.Plugins;
 using Microsoft.AspNetCore.Http;
 
 namespace HfsSharp.Http;
@@ -84,9 +85,12 @@ public sealed class AntiBruteForceService
 
     public AntiBruteOptions Options { get; private set; }
 
+    /// <summary>True while the compiled-in antibrute plugin is enabled.</summary>
+    public bool Enabled => PluginManifestPolicy.IsEnabled(_config.Current, AntiBrutePlugin.Id);
+
     public async Task<object?> AttemptingLoginAsync(AuthEventArgs args)
     {
-        if (args.Ctx is null)
+        if (!Enabled || args.Ctx is null)
             return null;
         var ip = ResolveIp(args);
         if (string.IsNullOrEmpty(ip))
@@ -153,6 +157,8 @@ public sealed class AntiBruteForceService
 
     public void FailedLogin(AuthEventArgs args)
     {
+        if (!Enabled)
+            return;
         var ip = ResolveIp(args);
         if (string.IsNullOrEmpty(ip))
             return;

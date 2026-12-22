@@ -15,6 +15,10 @@
       </div>
     </div>
 
+    <q-banner dense class="bg-warning text-dark q-mb-md">
+      {{ t('serverCodeUnsupported') }}
+    </q-banner>
+
     <q-tabs v-model="activeGroup" dense align="left" class="text-primary">
       <q-tab v-for="group in groups" :key="group" :name="group" :label="group" />
     </q-tabs>

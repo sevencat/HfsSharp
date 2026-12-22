@@ -57,6 +57,17 @@ public sealed class HfsConfigService
 
     public static IReadOnlyCollection<string> AllKeys => KnownKeys.Value;
 
+    /// <summary>Warning emitted when a legacy HFS <c>server_code</c> value is present but ignored.</summary>
+    public const string LegacyServerCodeWarning =
+        "server_code is ignored: user JavaScript execution is not supported.";
+
+    /// <summary>Legacy server_code stays readable for compatibility but is never executed.</summary>
+    public static bool NeedsLegacyServerCodeWarning(HfsConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        return !string.IsNullOrWhiteSpace(config.ServerCode);
+    }
+
     private HfsConfig Load()
     {
         var text = _store.GetString(StorageKey);

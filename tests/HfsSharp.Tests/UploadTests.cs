@@ -19,6 +19,7 @@ public sealed class UploadTests : IDisposable
     private readonly HfsStore _store;
     private readonly HfsConfigService _config;
     private readonly AccountService _accounts;
+    private readonly EventBus _events = new();
     private readonly UploadService _service;
 
     public UploadTests()
@@ -29,7 +30,7 @@ public sealed class UploadTests : IDisposable
         _store = new HfsStore(Path.Combine(_dir, "hfs.blite"));
         _config = new HfsConfigService(_store);
         _accounts = new AccountService(_config, new EventBus());
-        _service = new UploadService(_config, _accounts, _store);
+        _service = new UploadService(_config, _accounts, _store, _events);
         SetVfs("{\"source\":" + JsonSerializer.Serialize(_root)
             + ",\"can_upload\":true,\"can_delete\":true}");
     }
@@ -113,6 +114,87 @@ public sealed class UploadTests : IDisposable
 
     private static byte[] Bytes(string value) => Encoding.UTF8.GetBytes(value);
 
+    private async Task<(DefaultHttpContext Context, string Body)> SendAsync(
+        string method,
+        Stream requestBody,
+        string path,
+        Action<JsonObject>? configureQuery = null,
+        long? contentLength = null,
+        string sessionId = "test-session")
+    {
+        var context = new DefaultHttpContext();
+        var responseBody = new MemoryStream();
+        context.Response.Body = responseBody;
+        context.Request.Method = method;
+        context.Request.Path = path;
+        context.Request.Host = new HostString("example.com");
+        context.Request.Body = requestBody;
+        context.Request.ContentLength = contentLength ?? (requestBody.CanSeek ? requestBody.Length : null);
+
+        var state = new HfsRequestState
+        {
+            Context = context,
+            Host = "example.com",
+            ClientIp = "203.0.113.9",
+            Path = path,
+            OriginalPath = path,
+            GetOrHead = method is "GET" or "HEAD",
+            Query = new JsonObject(),
+        };
+        configureQuery?.Invoke(state.Query);
+        var holder = new SessionHolder(context, "hfs_http", new CookieSigner(["k1"]), secure: false, renew: false);
+        holder.EnsureSession().SetString("sessionId", sessionId);
+        state.SessionHolder = holder;
+        context.Items[HfsRequestState.ItemKey] = state;
+
+        Assert.True(await _service.HandleAsync(context, state));
+        return (context, Encoding.UTF8.GetString(responseBody.ToArray()));
+    }
+
+    private Task<(DefaultHttpContext Context, string Body)> PutAsync(
+        byte[] body, string path, Action<JsonObject>? query = null) =>
+        SendAsync("PUT", new MemoryStream(body), path, query);
+
+    private Task<(DefaultHttpContext Context, string Body)> GetAsync(
+        string path, Action<JsonObject> query) =>
+        SendAsync("GET", new MemoryStream([]), path, query);
+
+    private sealed class GatedStream(byte[] data) : Stream
+    {
+        private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _position;
+
+        public Task Started => _started.Task;
+        public void Release() => _release.TrySetResult();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (_position == 0)
+            {
+                _started.TrySetResult();
+                await _release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            if (_position >= data.Length)
+                return 0;
+            var count = Math.Min(buffer.Length, data.Length - _position);
+            data.AsMemory(_position, count).CopyTo(buffer);
+            _position += count;
+            return count;
+        }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     [Fact]
     public async Task Small_File_Is_Uploaded_And_Metadata_Persists()
     {
@@ -131,7 +213,7 @@ public sealed class UploadTests : IDisposable
 
         _store.Dispose();
         using var reopened = new HfsStore(Path.Combine(_dir, "hfs.blite"));
-        var again = new UploadService(new HfsConfigService(reopened), _accounts, reopened);
+        var again = new UploadService(new HfsConfigService(reopened), _accounts, reopened, _events);
         var restored = again.GetUploadMeta("/hello.txt");
         Assert.NotNull(restored);
         Assert.True(restored.Completed);
@@ -269,5 +351,115 @@ public sealed class UploadTests : IDisposable
         Assert.True(removed > 0);
         Assert.False(File.Exists(temp));
         Assert.Null(_service.GetUploadOwner("/" + Path.GetFileName(temp)));
+    }
+
+    [Fact]
+    public async Task Put_Uploads_File_And_Emits_Upload_Events()
+    {
+        var started = new List<UploadEventArgs>();
+        var finished = new List<UploadEventArgs>();
+        _events.On<UploadEventArgs>("uploadStart", e => started.Add(e));
+        _events.On<UploadEventArgs>("uploadFinished", e => finished.Add(e));
+
+        var (context, body) = await PutAsync(Bytes("put data"), "/put.txt");
+
+        Assert.Equal(HfsUris.HttpOk, context.Response.StatusCode);
+        Assert.Equal("put data", File.ReadAllText(Path.Combine(_root, "put.txt")));
+        Assert.Contains("/put.txt", body);
+        var start = Assert.Single(started);
+        Assert.Equal(Path.Combine(_root, "put.txt"), start.FullPath);
+        Assert.Equal(Path.Combine(_root, "upload-put.txt"), start.TempName);
+        var done = Assert.Single(finished);
+        Assert.Equal("/put.txt", done.Uri);
+    }
+
+    [Fact]
+    public async Task Put_Strict_Resume_Negotiates_With_412_And_Completes()
+    {
+        // An orphaned temp (no unfinished-upload grant) must trigger HFS's strict
+        // resume negotiation instead of silently appending.
+        var temp = UploadService.GetUploadTempFor(Path.Combine(_root, "resume.txt"));
+        File.WriteAllText(temp, "abcdef");
+
+        var (negotiate, _) = await PutAsync(Bytes("xyz"), "/resume.txt", q => q["resume"] = "3!");
+        Assert.Equal(HfsUris.HttpPreconditionFailed, negotiate.Response.StatusCode);
+        Assert.Equal("6", negotiate.Response.Headers["x-size"].ToString());
+        Assert.Equal("not-available", negotiate.Response.Headers["x-mtime-check"].ToString());
+
+        var (final, _) = await PutAsync(Bytes("ghij"), "/resume.txt", q => q["resume"] = "6");
+        Assert.Equal(HfsUris.HttpOk, final.Response.StatusCode);
+        Assert.Equal("abcdefghij", File.ReadAllText(Path.Combine(_root, "resume.txt")));
+    }
+
+    [Fact]
+    public async Task Get_Upload_Temp_Hash_Returns_XxHash32()
+    {
+        await PutAsync(Bytes("abcdef"), "/hash.txt", q => q["partial"] = "6");
+
+        var (context, body) = await GetAsync("/hash.txt", q => q["get"] = HfsUris.UploadTempHash);
+
+        Assert.Equal(HfsUris.HttpOk, context.Response.StatusCode);
+        Assert.Equal(XxHash32.HashHex(Bytes("abcdef")), body);
+    }
+
+    [Fact]
+    public async Task Put_Comment_And_Simulate_Are_Honored()
+    {
+        var (withComment, _) = await PutAsync(Bytes("x"), "/commented.txt", q => q["comment"] = "hello");
+        Assert.Equal(HfsUris.HttpOk, withComment.Response.StatusCode);
+        var ops = new FileOpsService(_config, _accounts, _store);
+        Assert.Equal("hello", ops.GetComment(Path.Combine(_root, "commented.txt"), _config.Current));
+
+        var (simulated, body) = await PutAsync([], "/simulated.txt", q => q["simulate"] = "100");
+        Assert.Equal(HfsUris.HttpOk, simulated.Response.StatusCode);
+        Assert.Empty(body);
+        Assert.False(File.Exists(Path.Combine(_root, "simulated.txt")));
+    }
+
+    [Fact]
+    public async Task Concurrent_Put_To_Same_Temp_Returns_Conflict()
+    {
+        var gated = new GatedStream(Bytes("slow"));
+        var firstTask = SendAsync("PUT", gated, "/locked.txt", q => q["id"] = "same", contentLength: 4);
+        await gated.Started;
+
+        var (second, body) = await SendAsync("PUT", new MemoryStream(Bytes("other")), "/locked.txt",
+            q => q["id"] = "same");
+
+        Assert.Equal(HfsUris.HttpConflict, second.Response.StatusCode);
+        Assert.Contains("retry", body);
+        gated.Release();
+        var (first, _) = await firstTask;
+        Assert.Equal(HfsUris.HttpOk, first.Response.StatusCode);
+        Assert.Equal("slow", File.ReadAllText(Path.Combine(_root, "locked.txt")));
+    }
+
+    [Fact]
+    public async Task Unfinished_Put_Temp_Is_Deleted_After_Delay()
+    {
+        SetConfig("delete_unfinished_uploads_after", "1");
+        await PutAsync(Bytes("partial"), "/delayed.txt", q => q["partial"] = "7");
+        var temp = UploadService.GetUploadTempFor(Path.Combine(_root, "delayed.txt"));
+        Assert.True(File.Exists(temp));
+
+        await Task.Delay(1300);
+
+        Assert.False(File.Exists(temp));
+        Assert.Null(_service.GetUploadOwner("/upload-delayed.txt"));
+    }
+
+    [Fact]
+    public async Task UploadStart_Can_Prevent_Upload()
+    {
+        _events.On("uploadStart", (_, ctx) =>
+        {
+            ctx.PreventDefault();
+            return null;
+        });
+
+        var (context, _) = await PutAsync(Bytes("nope"), "/blocked-start.txt");
+
+        Assert.Equal(HfsUris.HttpForbidden, context.Response.StatusCode);
+        Assert.False(File.Exists(Path.Combine(_root, "blocked-start.txt")));
     }
 }

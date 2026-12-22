@@ -112,7 +112,7 @@ public sealed class AdminCertApiTests : IDisposable
             dns.Add((JsonNode?)new JsonObject
             {
                 ["id"] = "dns" + index,
-                ["provider"] = "local",
+                ["provider"] = "Cloudflare",
                 ["config_version"] = 1,
                 ["credentials"] = credentials,
             });
@@ -134,7 +134,11 @@ public sealed class AdminCertApiTests : IDisposable
         Assert.Equal("", initial!["domain"]!.GetValue<string>());
         Assert.Equal("http-01", initial["challenge"]!.GetValue<string>());
         Assert.Empty(initial["dns"]!.AsArray());
-        Assert.Empty(initial["providers"]!.AsArray());
+        var providers = initial["providers"]!.AsArray();
+        Assert.NotEmpty(providers);
+        Assert.Contains(providers, p => p!["id"]!.GetValue<string>() == "Cloudflare"
+            && p["config_version"]!.GetValue<int>() == 1
+            && p["available"]!.GetValue<bool>());
 
         var (status, saved, _) = await CallAsync("set_acme", new JsonObject
         {

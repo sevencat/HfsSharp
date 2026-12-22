@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using HfsSharp.Accounts;
 using HfsSharp.Config;
 using HfsSharp.Foundation;
+using HfsSharp.Plugins;
 using HfsSharp.Storage;
 using HfsSharp.Vfs;
 using Microsoft.AspNetCore.Http;
@@ -125,6 +126,12 @@ public static class DescriptIon
     }
 }
 
+/// <summary>Arguments of the cancellable HFS <c>deleting</c> event.</summary>
+public sealed record DeleteEventArgs(VfsNode Node, HfsRequestState State)
+{
+    public HttpContext Ctx => State.Context;
+}
+
 /// <summary>
 /// File operations and metadata APIs ported from HFS frontEndApis.ts, comments.ts,
 /// fileAttr.ts and deletePermission.ts. Metadata follows physical moves; comments
@@ -135,12 +142,14 @@ public sealed class FileOpsService
     private readonly HfsConfigService _config;
     private readonly AccountService _accounts;
     private readonly HfsStore _store;
+    private readonly EventBus? _events;
 
-    public FileOpsService(HfsConfigService config, AccountService accounts, HfsStore store)
+    public FileOpsService(HfsConfigService config, AccountService accounts, HfsStore store, EventBus? events = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _accounts = accounts ?? throw new ArgumentNullException(nameof(accounts));
         _store = store ?? throw new ArgumentNullException(nameof(store));
+        _events = events;
     }
 
     public void Register(ApiDispatcher api)
@@ -406,18 +415,59 @@ public sealed class FileOpsService
             Check(tree, existing, PermissionKeys.CanDelete, access);
     }
 
-    private Task<JsonNode?> DeleteAsync(HttpContext context, HfsRequestState state, JsonObject p)
+    /// <summary>Deletes a shared file/folder and returns the HFS status code without writing a response.</summary>
+    public async Task<int> DeleteSharedAsync(HttpContext context, HfsRequestState state, string uri)
+    {
+        try
+        {
+            await DeleteCoreAsync(context, state, uri).ConfigureAwait(false);
+            return HfsUris.HttpOk;
+        }
+        catch (ApiException ex)
+        {
+            return ex.StatusCode;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return HfsUris.HttpServerError;
+        }
+    }
+
+    /// <summary>Handles plain HTTP DELETE on a shared file/folder (serveGuiAndSharedFiles.ts).</summary>
+    public async Task<bool> HandleHttpDeleteAsync(HttpContext context, HfsRequestState state)
+    {
+        if (!HttpMethods.IsDelete(context.Request.Method))
+            return false;
+        context.Response.StatusCode = await DeleteSharedAsync(context, state, state.Path).ConfigureAwait(false);
+        return true;
+    }
+
+    private async Task<JsonNode?> DeleteAsync(HttpContext context, HfsRequestState state, JsonObject p)
+    {
+        await DeleteCoreAsync(context, state, String(p, "uri"), HfsUris.HttpFailedDependency).ConfigureAwait(false);
+        return new JsonObject();
+    }
+
+    private async Task DeleteCoreAsync(
+        HttpContext context, HfsRequestState state, string uri,
+        int missingSourceStatus = HfsUris.HttpMethodNotAllowed)
     {
         var cfg = _config.Current;
-        var uri = String(p, "uri");
         var (tree, access) = Context(state, cfg);
         var node = tree.UrlToNode(uri, access) ?? throw new ApiException(HfsUris.HttpNotFound);
         if (string.IsNullOrEmpty(node.Source))
-            throw new ApiException(HfsUris.HttpFailedDependency);
+            throw new ApiException(missingSourceStatus);
+        if (!File.Exists(node.Source) && !Directory.Exists(node.Source))
+            throw new ApiException(HfsUris.HttpNotFound);
         CheckDeleteTree(tree, node, node.Source, access);
+        if (_events is not null)
+        {
+            var result = await _events.EmitAsync("deleting", new DeleteEventArgs(node, state)).ConfigureAwait(false);
+            if (result.IsDefaultPrevented)
+                throw new ApiException(HfsUris.HttpFailedDependency);
+        }
         DeletePhysical(node.Source);
         DeleteMetadata(VfsPathOf(node, state), node.Source, cfg);
-        return Task.FromResult<JsonNode?>(new JsonObject());
     }
 
     private void CheckDeleteTree(VfsTree tree, VfsNode node, string source, VfsAccess access)
@@ -452,7 +502,7 @@ public sealed class FileOpsService
         return Task.FromResult<JsonNode?>(new JsonObject());
     }
 
-    private Task<JsonNode?> GetFileDetailsAsync(HttpContext context, HfsRequestState state, JsonObject p)
+    private async Task<JsonNode?> GetFileDetailsAsync(HttpContext context, HfsRequestState state, JsonObject p)
     {
         var cfg = _config.Current;
         if (p["uris"] is not JsonArray uris || uris.Count == 0
@@ -464,7 +514,7 @@ public sealed class FileOpsService
             .CheckSimple(WhoValue.ParseConfig(cfg.ShowUploader), state.Username, isAdmin).IsAllowed;
         var details = new JsonArray();
         if (!showUploader)
-            return Task.FromResult<JsonNode?>(new JsonObject { ["details"] = details });
+            return new JsonObject { ["details"] = details };
         foreach (var item in uris)
         {
             if (item is not JsonValue value || !value.TryGetValue<string>(out var uri))
@@ -478,28 +528,34 @@ public sealed class FileOpsService
                 details.Add((JsonNode?)JsonValue.Create(false));
                 continue;
             }
-            var meta = _store.Get(HfsKeys.FileAttr(VfsPathOf(node, state) + ":uploader"),
+            var vfsPath = VfsPathOf(node, state);
+            var meta = _store.Get(HfsKeys.FileAttr(vfsPath + ":uploader"),
                 HfsJsonContext.Default.UploadMeta);
-            if (meta is null)
+            var owner = _store.Get(HfsKeys.UploadOwner(vfsPath), HfsJsonContext.Default.UploadOwner);
+            if (meta is null && owner is null)
             {
                 details.Add((JsonNode?)JsonValue.Create(false));
                 continue;
             }
             var mime = FileDownloadService.ResolveMime(node.Source ?? node.Name, node.Mime,
                 MimeConfig.FromConfig(cfg));
-            details.Add((JsonNode?)new JsonObject
+            var detail = new JsonObject
             {
                 ["upload"] = new JsonObject
                 {
-                    ["username"] = meta.Username,
-                    ["ip"] = isAdmin ? meta.Ip : null,
-                    ["approved"] = meta.Approved,
-                    ["completed"] = meta.Completed,
+                    ["username"] = meta?.Username ?? owner?.Username,
+                    ["ip"] = isAdmin ? meta?.Ip ?? owner?.Ip : null,
+                    ["approved"] = meta?.Approved ?? true,
+                    ["completed"] = meta?.Completed ?? true,
                 },
                 ["activeContent"] = isAdmin && MimeTypes.IsActiveContentMime(mime),
-            });
+            };
+            details.Add((JsonNode?)detail);
+            if (_events is not null)
+                await _events.EmitAsync(PluginEventNames.FileDetails,
+                    new PluginFileDetailsEventArgs(detail, uri, isAdmin, meta, owner)).ConfigureAwait(false);
         }
-        return Task.FromResult<JsonNode?>(new JsonObject { ["details"] = details });
+        return new JsonObject { ["details"] = details };
     }
 
     private Task<JsonNode?> SetUploadApprovedAsync(HttpContext context, HfsRequestState state, JsonObject p)

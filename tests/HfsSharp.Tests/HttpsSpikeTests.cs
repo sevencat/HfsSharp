@@ -149,6 +149,7 @@ public class HttpsSpikeTests
 
         Assert.NotNull(f.Host.HttpsPort);
         Assert.Equal(f.HttpsPort, f.Host.HttpsPort);
+        Assert.Null(f.Host.CertificateError);
 
         var https = await f.Https.GetAsync("/health");
         Assert.Equal(HttpStatusCode.OK, https.StatusCode);
@@ -271,6 +272,8 @@ public class HttpsSpikeTests
             startHttps: false);
 
         Assert.Null(f.Host.HttpsPort);
+        Assert.False(string.IsNullOrEmpty(f.Host.CertificateError));
+        Assert.Contains("nonexistent-cert.cer", f.Host.CertificateError, StringComparison.Ordinal);
         var http = await f.Http.GetAsync("/health");
         Assert.Equal(HttpStatusCode.OK, http.StatusCode);
         Assert.DoesNotContain(f.Host.Addresses, a => a.StartsWith("https://", StringComparison.OrdinalIgnoreCase));

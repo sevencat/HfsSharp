@@ -13,6 +13,7 @@ export interface FileListEntry {
   target?: string
   icon?: boolean | string
   order?: number
+  hits?: number
 }
 
 export interface FolderProps {
@@ -96,4 +97,70 @@ export async function fetchFileList(
       params[key] = value
   }
   return apiCall<FileListResponse>('get_file_list', params, { signal })
+}
+
+export interface FileApprovalDetail {
+  upload?: {
+    username: string
+    ip?: string | null
+    approved: boolean
+    completed: boolean
+  }
+  activeContent?: boolean
+  uploader?: {
+    text: string
+    icon?: boolean
+    iconOnly?: boolean
+    tooltip?: string
+  }
+}
+
+/** File operation API wrappers matching src/HfsSharp/Http/FileOpsService.cs. */
+export function createFolder(uri: string, name: string): Promise<unknown> {
+  return apiCall('create_folder', { uri, name })
+}
+
+export function renameEntry(uri: string, dest: string): Promise<unknown> {
+  return apiCall('rename', { uri, dest })
+}
+
+export function moveEntries(from: string[], to: string): Promise<unknown> {
+  return apiCall('move_files', { uri_from: from, uri_to: to })
+}
+
+export function copyEntries(from: string[], to: string): Promise<unknown> {
+  return apiCall('copy_files', { uri_from: from, uri_to: to })
+}
+
+export function deleteEntry(uri: string): Promise<unknown> {
+  return apiCall('delete', { uri })
+}
+
+export function setComment(uri: string, comment: string): Promise<unknown> {
+  return apiCall('comment', { uri, comment })
+}
+
+export function setUploadApproved(uri: string, approved: boolean): Promise<unknown> {
+  return apiCall('set_upload_approved', { uri, approved })
+}
+
+/** Admin-only uploader/approval details; false means the entry has no visible details. */
+export function getFileDetails(uris: string[]): Promise<{
+  details: Array<false | FileApprovalDetail>
+}> {
+  return apiCall('get_file_details', { uris })
+}
+
+export interface FileAttributes {
+  attributes?: string[]
+  comment?: string | null
+  uploader?: {
+    username: string
+    approved: boolean
+    completed: boolean
+  } | null
+}
+
+export function getFileAttr(uri: string): Promise<FileAttributes> {
+  return apiCall('get_file_attr', { uri })
 }

@@ -51,6 +51,26 @@ export function apiPrefix(): string {
   return prefix ? prefix + API_PREFIX : API_PREFIX
 }
 
+/** Prefix a shared-file URI (not an API command) with the reverse-proxy base URL. */
+export function resourceUrl(uri: string): string {
+  const prefix = getBootstrap()?.prefixUrl ?? ''
+  const path = uri.startsWith('/') ? uri : `/${uri}`
+  return prefix ? prefix.replace(/\/$/, '') + path : path
+}
+
+/** Raw fetch against a shared-file URI; API JSON parsing and error mapping are skipped. */
+export function resourceFetch(uri: string, init: RequestInit = {}): Promise<Response> {
+  const headers = new Headers(init.headers)
+  if (init.method && init.method !== 'GET' && !headers.has(CSRF_HEADER))
+    headers.set(CSRF_HEADER, CSRF_VALUE)
+  return fetch(resourceUrl(uri), { ...init, headers })
+}
+
+/** REST DELETE on a shared file/folder, used by file operations and upload rollback. */
+export function deleteResource(uri: string, init: RequestInit = {}): Promise<Response> {
+  return resourceFetch(uri, { ...init, method: 'DELETE' })
+}
+
 function isGetApi(name: string): boolean {
   return name.startsWith('get_')
 }

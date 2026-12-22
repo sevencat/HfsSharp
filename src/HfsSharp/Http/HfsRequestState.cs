@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using HfsSharp.Accounts;
 using HfsSharp.Foundation;
 using HfsSharp.Logging;
+using HfsSharp.Vfs;
 using Microsoft.AspNetCore.Http;
 
 namespace HfsSharp.Http;
@@ -93,6 +94,11 @@ public sealed class HfsRequestState
     public int? Uploads { get; set; }
     public bool IncludesLastByte { get; set; }
     public JsonObject? LogExtra { get; set; }
+
+    // download-counter plugin markers
+    public VfsNode? DownloadNode { get; set; }
+    public IReadOnlyList<string>? ArchiveEntryPaths { get; set; }
+    public bool DownloadCounterIgnore { get; set; }
 
     // compression controls (ctx.compress in HFS)
     public bool CompressionDisabled { get; set; }

@@ -33,19 +33,34 @@ public sealed class HfsHostOptions
 /// </summary>
 public sealed class HfsHost : IAsyncDisposable
 {
+    /// <summary>Emitted once when the HTTPS listener is bound and ready.</summary>
+    public const string HttpsReadyEvent = "httpsReady";
+
     private readonly WebApplication _app;
     private readonly List<string> _addresses = [];
+    private readonly CertificateProviderRef _certificateProviderRef;
     private int? _httpsPort;
+    private bool _httpsReadyEmitted;
 
-    private HfsHost(WebApplication app, PipelineHooks hooks, HfsHostOptions options)
+    private HfsHost(
+        WebApplication app,
+        PipelineHooks hooks,
+        HfsHostOptions options,
+        string? certificateError,
+        CertificateProviderRef certificateProviderRef)
     {
         _app = app;
         Hooks = hooks;
         Options = options;
+        CertificateError = certificateError;
+        _certificateProviderRef = certificateProviderRef;
     }
 
     public PipelineHooks Hooks { get; }
     public HfsHostOptions Options { get; }
+
+    /// <summary>Reason the HTTPS listener could not start, if configured but unusable.</summary>
+    public string? CertificateError { get; }
     public ApiDispatcher Api => _app.Services.GetRequiredService<ApiDispatcher>();
     public IServiceProvider Services => _app.Services;
 
@@ -75,7 +90,9 @@ public sealed class HfsHost : IAsyncDisposable
         builder.Services.AddSingleton(hooks);
 
         var hostRef = new HostState();
+        var certificateProviderRef = new CertificateProviderRef();
         hooks.HttpsWorkingPort ??= () => hostRef.Value?.HttpsPort;
+        string? certificateError = null;
 
         builder.WebHost.ConfigureKestrel(kestrel =>
         {
@@ -91,13 +108,22 @@ public sealed class HfsHost : IAsyncDisposable
             if (cfg.Port != HfsUris.PortDisabled)
                 Listen(kestrel, listenAddress, cfg.Port, httpsCert: null);
 
+            HttpsCertificateProvider? certificateProvider = null;
             if (cfg.HttpsPort >= 0)
             {
-                if (TryLoadCertificate(cfg, out var certificate, out var error))
-                    Listen(kestrel, listenAddress, cfg.HttpsPort, certificate);
+                certificateProvider = new HttpsCertificateProvider(options.Config);
+                var error = certificateProvider.GetInitialError();
+                if (error is null)
+                    Listen(kestrel, listenAddress, cfg.HttpsPort, httpsCert: null, provider: certificateProvider);
                 else
-                    Console.Error.WriteLine("Failed to create https server: check your private key and certificate" + (error is null ? "" : " (" + error + ")"));
+                {
+                    certificateProvider.Dispose();
+                    certificateProvider = null;
+                    certificateError = error ?? "unknown certificate error";
+                    Console.Error.WriteLine("Failed to create https server: check your private key and certificate (" + certificateError + ")");
+                }
             }
+            certificateProviderRef.Value = certificateProvider;
         });
 
         var pipeline = new HfsPipeline(options.Config, options.Events, options.Logs, api, hooks, options.EnableHealthEndpoint, options.ApiBodyMaxBytes);
@@ -108,26 +134,40 @@ public sealed class HfsHost : IAsyncDisposable
         var app = builder.Build();
         app.Run(context => app.Services.GetRequiredService<HfsPipeline>().InvokeAsync(context));
 
-        var host = new HfsHost(app, hooks, options);
+        var host = new HfsHost(app, hooks, options, certificateError, certificateProviderRef);
         hostRef.Value = host;
         return host;
     }
 
-    private static void Listen(Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions kestrel, IPAddress? address, int port, X509Certificate2? httpsCert)
+    private static void Listen(
+        Microsoft.AspNetCore.Server.Kestrel.Core.KestrelServerOptions kestrel,
+        IPAddress? address,
+        int port,
+        X509Certificate2? httpsCert,
+        HttpsCertificateProvider? provider = null)
     {
+        void ConfigureHttps(Microsoft.AspNetCore.Server.Kestrel.Https.HttpsConnectionAdapterOptions https)
+        {
+            if (provider is not null)
+                https.ServerCertificateSelector = (_, _) => provider.GetCertificate();
+            else if (httpsCert is not null)
+                https.ServerCertificate = httpsCert;
+        }
+
+        var useHttps = provider is not null || httpsCert is not null;
         if (address is null)
         {
-            if (httpsCert is null)
-                kestrel.ListenAnyIP(port);
+            if (useHttps)
+                kestrel.ListenAnyIP(port, listen => listen.UseHttps(ConfigureHttps));
             else
-                kestrel.ListenAnyIP(port, listen => listen.UseHttps(httpsCert));
+                kestrel.ListenAnyIP(port);
         }
         else
         {
-            if (httpsCert is null)
-                kestrel.Listen(address, port);
+            if (useHttps)
+                kestrel.Listen(address, port, listen => listen.UseHttps(ConfigureHttps));
             else
-                kestrel.Listen(address, port, listen => listen.UseHttps(httpsCert));
+                kestrel.Listen(address, port);
         }
     }
 
@@ -237,6 +277,11 @@ public sealed class HfsHost : IAsyncDisposable
     {
         await _app.StartAsync(cancellationToken).ConfigureAwait(false);
         RefreshBoundAddresses();
+        if (_httpsPort is not null && !_httpsReadyEmitted)
+        {
+            _httpsReadyEmitted = true;
+            Options.Events.Emit(HttpsReadyEvent, this);
+        }
     }
 
     /// <summary>
@@ -286,10 +331,104 @@ public sealed class HfsHost : IAsyncDisposable
     {
         try { await _app.DisposeAsync().ConfigureAwait(false); }
         catch { }
+        _certificateProviderRef.Value?.Dispose();
+        _certificateProviderRef.Value = null;
     }
 
     private sealed class HostState
     {
         public HfsHost? Value;
+    }
+
+    private sealed class CertificateProviderRef
+    {
+        public HttpsCertificateProvider? Value;
+    }
+}
+
+/// <summary>
+/// Supplies the TLS certificate for each Kestrel handshake, reloading it when
+/// cert/private_key or their files change so ACME-issued certificates go live
+/// without restarting the HTTPS listener.
+/// </summary>
+public sealed class HttpsCertificateProvider : IDisposable
+{
+    private readonly HfsConfigService _config;
+    private readonly object _sync = new();
+    private readonly List<(string Key, X509Certificate2 Certificate)> _cache = [];
+    private bool _disposed;
+
+    public HttpsCertificateProvider(HfsConfigService config) =>
+        _config = config ?? throw new ArgumentNullException(nameof(config));
+
+    /// <summary>Returns the startup certificate load failure, if any.</summary>
+    public string? GetInitialError()
+    {
+        var cfg = _config.Current;
+        if (!HfsHost.TryLoadCertificate(cfg, out var certificate, out var error))
+            return error ?? "unknown certificate error";
+        certificate?.Dispose();
+        return null;
+    }
+
+    public X509Certificate2? GetCertificate()
+    {
+        var cfg = _config.Current;
+        var key = BuildCacheKey(cfg);
+        lock (_sync)
+        {
+            if (_disposed)
+                return null;
+            foreach (var entry in _cache)
+            {
+                if (entry.Key == key)
+                    return entry.Certificate;
+            }
+            if (!HfsHost.TryLoadCertificate(cfg, out var loaded, out _) || loaded is null)
+                return _cache.Count > 0 ? _cache[^1].Certificate : null;
+            _cache.Add((key, loaded));
+            while (_cache.Count > 2)
+            {
+                var retired = _cache[0];
+                _cache.RemoveAt(0);
+                try { retired.Certificate.Dispose(); } catch { }
+            }
+            return loaded;
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (_sync)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            foreach (var (_, certificate) in _cache)
+            {
+                try { certificate.Dispose(); } catch { }
+            }
+            _cache.Clear();
+        }
+    }
+
+    private static string BuildCacheKey(HfsConfig cfg)
+    {
+        var parts = new List<string>(4) { cfg.Cert ?? "", cfg.PrivateKey ?? "" };
+        foreach (var path in new[] { cfg.Cert, cfg.PrivateKey })
+        {
+            if (string.IsNullOrEmpty(path) || path.Contains('\n'))
+                continue;
+            try
+            {
+                var info = new FileInfo(path);
+                parts.Add(info.Exists ? info.LastWriteTimeUtc.Ticks + ":" + info.Length : "missing");
+            }
+            catch
+            {
+                parts.Add("stat-error");
+            }
+        }
+        return string.Join('|', parts);
     }
 }

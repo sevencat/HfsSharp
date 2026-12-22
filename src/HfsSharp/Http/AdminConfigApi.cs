@@ -10,7 +10,8 @@ public sealed record ConfigPortStatus(
     bool HttpListening,
     bool HttpsListening,
     int HttpPort,
-    int HttpsPort)
+    int HttpsPort,
+    string? CertificateError = null)
 {
     public static ConfigPortStatus FromHost(HfsHost? host, HfsConfig config)
     {
@@ -26,7 +27,7 @@ public sealed record ConfigPortStatus(
             break;
         }
         var httpsPort = host?.HttpsPort ?? config.HttpsPort;
-        return new ConfigPortStatus(httpListening, host?.HttpsPort is not null, httpPort, httpsPort);
+        return new ConfigPortStatus(httpListening, host?.HttpsPort is not null, httpPort, httpsPort, host?.CertificateError);
     }
 
     public JsonObject ToJson(HfsConfig config) => new()
@@ -43,6 +44,7 @@ public sealed record ConfigPortStatus(
             ["port"] = HttpsPort,
             ["configuredPort"] = config.HttpsPort,
         },
+        ["certificateError"] = CertificateError,
     };
 }
 

@@ -59,6 +59,7 @@ public sealed class AdminCertApi
             || dnsArray.Count > 1)
             throw new ApiException(HfsUris.HttpBadRequest, "Invalid certificate settings");
 
+        var previous = await _acme.GetSettingsAsync(context.RequestAborted).ConfigureAwait(false);
         var dns = new List<AcmeDnsConfig>(dnsArray.Count);
         foreach (var item in dnsArray)
         {
@@ -79,6 +80,15 @@ public sealed class AdminCertApi
                     throw new ApiException(HfsUris.HttpBadRequest, "Invalid DNS configuration");
                 credentials[name] = text;
             }
+            var info = AcmeDnsCatalog.Providers.FirstOrDefault(p =>
+                p.Id == provider && p.ConfigVersion == version);
+            var wasConfigured = previous.Dns.Any(c =>
+                c.Id == id && c.Provider == provider && c.ConfigVersion == version);
+            // Retain credentials for an unavailable provider so switching back to HTTP doesn't lose them.
+            if (info is null && !wasConfigured || info is not null && !info.Available && !wasConfigured)
+                throw new ApiException(HfsUris.HttpBadRequest, "Invalid DNS configuration; select a supported provider");
+            if (info is not null && credentials.Keys.Any(key => !info.Fields.ContainsKey(key)))
+                throw new ApiException(HfsUris.HttpBadRequest, "Invalid DNS configuration; select a supported provider");
             dns.Add(new AcmeDnsConfig(id, provider, version, credentials));
         }
 
@@ -208,13 +218,38 @@ public sealed class AdminCertApi
                 ["credentials"] = credentials,
             });
         }
+        var providers = new JsonArray();
+        foreach (var info in AcmeDnsCatalog.Providers)
+        {
+            var fields = new JsonObject();
+            foreach (var (name, field) in info.Fields)
+            {
+                var entry = new JsonObject();
+                if (field.Label is not null)
+                    entry["label"] = field.Label;
+                if (field.Secret)
+                    entry["secret"] = true;
+                fields[name] = entry;
+            }
+            var provider = new JsonObject
+            {
+                ["id"] = info.Id,
+                ["label"] = info.Label,
+                ["config_version"] = info.ConfigVersion,
+                ["fields"] = fields,
+                ["available"] = info.Available,
+            };
+            if (info.HelpUrl is not null)
+                provider["help_url"] = info.HelpUrl;
+            providers.Add((JsonNode?)provider);
+        }
         return new JsonObject
         {
             ["domain"] = settings.Domain,
             ["renew"] = settings.Renew,
             ["challenge"] = settings.Challenge,
             ["dns"] = dns,
-            ["providers"] = new JsonArray(),
+            ["providers"] = providers,
         };
     }
 

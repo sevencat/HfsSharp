@@ -8,6 +8,10 @@
     small/large download throughput, concurrent downloads and WebDAV PUT upload
     throughput. Prints a markdown table; all temporary state is removed.
 
+    The WebDAV PUT benchmark is intentionally anonymous: force_webdav_login and
+    webdav_initial_auth are disabled for this isolated run so the measurement is
+    not dominated by an authentication challenge.
+
 .PARAMETER Exe
     Path to hfs.exe. Defaults to <repo>/artifacts/publish/win-x64/hfs.exe.
 
@@ -98,6 +102,10 @@ try {
     [void]$startInfo.ArgumentList.Add([string]$port)
     [void]$startInfo.ArgumentList.Add('--vfs')
     [void]$startInfo.ArgumentList.Add($vfs)
+    [void]$startInfo.ArgumentList.Add('--force_webdav_login')
+    [void]$startInfo.ArgumentList.Add('false')
+    [void]$startInfo.ArgumentList.Add('--webdav_initial_auth')
+    [void]$startInfo.ArgumentList.Add('false')
 
     $startupWatch = [System.Diagnostics.Stopwatch]::StartNew()
     $process = [System.Diagnostics.Process]::Start($startInfo)

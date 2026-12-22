@@ -7,6 +7,7 @@ using System.Text.Json.Nodes;
 using HfsSharp.Accounts;
 using HfsSharp.Config;
 using HfsSharp.Foundation;
+using HfsSharp.Plugins;
 using HfsSharp.Vfs;
 using Microsoft.AspNetCore.Http;
 
@@ -47,6 +48,7 @@ public sealed class FileBrowserService
     private readonly HfsConfigService _config;
     private readonly AccountService _accounts;
     private readonly FileDownloadService.DownloadCoordinator _coordinator;
+    private readonly EventBus? _events;
     private readonly ConcurrentDictionary<string, FolderSize> _partialSizes = new(StringComparer.Ordinal);
 
     /// <summary>Optional plugin-style hook to drop entries from a listing.</summary>
@@ -61,11 +63,13 @@ public sealed class FileBrowserService
     public FileBrowserService(
         HfsConfigService config,
         AccountService accounts,
-        FileDownloadService.DownloadCoordinator coordinator)
+        FileDownloadService.DownloadCoordinator coordinator,
+        EventBus? events = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _accounts = accounts ?? throw new ArgumentNullException(nameof(accounts));
         _coordinator = coordinator ?? throw new ArgumentNullException(nameof(coordinator));
+        _events = events;
     }
 
     public void Register(ApiDispatcher api)
@@ -112,7 +116,7 @@ public sealed class FileBrowserService
         var entries = await BuildEntriesAsync(context, ctx, node, access, options, context.RequestAborted).ConfigureAwait(false);
         var array = new JsonArray();
         foreach (var entry in entries)
-            array.Add((JsonNode)EntryToJson(entry, !options.ExcludeCreated));
+            array.Add((JsonNode)BuildEntryJson(entry, !options.ExcludeCreated, options.Uri));
         props["list"] = array;
         return props;
     }
@@ -234,7 +238,7 @@ public sealed class FileBrowserService
         {
             if (i > 0)
                 await WriteChunkAsync(context, ",").ConfigureAwait(false);
-            await WriteChunkAsync(context, EntryToJson(entries[i], !options.ExcludeCreated).ToJsonString()).ConfigureAwait(false);
+            await WriteChunkAsync(context, BuildEntryJson(entries[i], !options.ExcludeCreated, options.Uri).ToJsonString()).ConfigureAwait(false);
         }
         await WriteChunkAsync(context, "]}").ConfigureAwait(false);
     }
@@ -278,6 +282,7 @@ public sealed class FileBrowserService
             await using var throttledBody = new ThrottledStream(context.Response.Body, group, leaveOpen: true);
             await using var archive = new ZipArchive(throttledBody, ZipArchiveMode.Create, leaveOpen: true);
             var used = new HashSet<string>(StringComparer.Ordinal);
+            var writtenFiles = new List<string>();
             foreach (var spec in specs)
             {
                 if (!used.Add(spec.Path))
@@ -293,8 +298,11 @@ public sealed class FileBrowserService
                         FileOptions.SequentialScan | FileOptions.Asynchronous);
                     await using var target = entry.Open();
                     await source.CopyToAsync(target, 64 * 1024, context.RequestAborted).ConfigureAwait(false);
+                    writtenFiles.Add(spec.Path);
                 }
             }
+            state.ArchiveEntryPaths = writtenFiles;
+            state.IncludesLastByte = true;
         }
         catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
         {
@@ -516,6 +524,14 @@ public sealed class FileBrowserService
         VfsTree.MasksCouldGivePermission(node.Masks, PermissionKeys.CanRead)
         || node.Children?.Any(c => c.Permissions.TryGetValue(PermissionKeys.CanRead, out var who)
             && who is not null && !ReferenceEquals(who, WhoValue.NoOne)) == true;
+
+    private JsonObject BuildEntryJson(FileListEntry entry, bool includeCreated, string listUri)
+    {
+        var obj = EntryToJson(entry, includeCreated);
+        if (_events is not null)
+            _events.Emit(PluginEventNames.VfsDirEntry, new PluginDirEntryEventArgs(obj, listUri, entry.Name));
+        return obj;
+    }
 
     private static JsonObject EntryToJson(FileListEntry entry, bool includeCreated)
     {

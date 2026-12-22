@@ -4,6 +4,7 @@ using HfsSharp.Config;
 using HfsSharp.Foundation;
 using HfsSharp.Http;
 using HfsSharp.Logging;
+using HfsSharp.Plugins;
 using HfsSharp.Storage;
 using Microsoft.AspNetCore.Http.Json;
 
@@ -40,6 +41,38 @@ config.Subscribe(_ => FormatUtil.DefaultK = config.Current.Size1024 ? 1024 : 100
 
 var events = new EventBus();
 using var logs = new LogManager(config, events);
+if (HfsConfigService.NeedsLegacyServerCodeWarning(current))
+{
+    Console.Error.WriteLine("Warning: " + HfsConfigService.LegacyServerCodeWarning);
+    logs.Error.WriteLine("Warning: " + HfsConfigService.LegacyServerCodeWarning, DateTimeOffset.Now);
+}
+PluginManifest.Register(
+    new PluginMetadata(AntiBrutePlugin.Id, "Anti-brute", "3.3", "antibrute.description"),
+    static () => new AntiBrutePlugin(),
+    static () => AntiBrutePlugin.CreateDescriptor());
+PluginManifest.Register(
+    new PluginMetadata(DownloadCounterPlugin.Id, "Download counter", "6.4", "download-counter.description"),
+    static () => new DownloadCounterPlugin(),
+    static () => DownloadCounterPlugin.CreateDescriptor());
+PluginManifest.Register(
+    new PluginMetadata(ListUploaderPlugin.Id, "List uploader", "1.0", "list-uploader.description"),
+    static () => new ListUploaderPlugin(),
+    static () => ListUploaderPlugin.CreateDescriptor());
+PluginManifest.Register(
+    new PluginMetadata(ExamplePlugin.Id, "Example", "1.0.0", "example.description"),
+    static () => new ExamplePlugin(),
+    static () => ExamplePlugin.CreateDescriptor());
+await using var pluginHost = new PluginHost(
+    new PluginContext(() => config.Current, events, line => logs.Debug?.Write(line), store: store));
+await pluginHost.StartAsync();
+foreach (var status in pluginHost.Statuses.Where(static status => status.Error is not null))
+    logs.Debug?.Write($"plugin {status.Metadata.Id} failed: {status.Error}");
+var pluginPipeline = new PluginMiddlewarePipeline(
+    pluginHost.Extensions,
+    (id, operation, error) => logs.Debug?.Write($"plugin {id} {operation} failed: {error.Message}"));
+var outbound = new OutboundProxyService(config, log: line => logs.Debug?.Write(line));
+if (!config.HadStoredConfig)
+    outbound.TryDetectWindowsProxy();
 var cookieSigningKeys = Environment.GetEnvironmentVariable("COOKIE_SIGN_KEYS");
 var stamps = new SessionStampStore(store, persistent: cookieSigningKeys is not null);
 var accounts = new AccountService(config, events, stamps);
@@ -50,7 +83,7 @@ var api = new ApiDispatcher
 };
 var security = new SecurityService(config, events, accounts, store);
 HfsHost? configHost = null;
-var customHtml = new CustomHtmlService(store, config);
+var customHtml = new CustomHtmlService(store, config, pluginHost.Extensions);
 var errorPages = new ErrorPageService(config, customHtml);
 var configApi = new AdminConfigApi(config, store.DatabasePath, () => customHtml.GetText());
 configApi.PortStatus = () => ConfigPortStatus.FromHost(configHost, config.Current);
@@ -59,7 +92,7 @@ var systemApi = new AdminSystemApi(config, accounts, store.DatabasePath, customH
 systemApi.PortStatus = () => ConfigPortStatus.FromHost(configHost, config.Current);
 systemApi.Addresses = () => configHost?.Addresses ?? [];
 systemApi.Register(api);
-var languages = new LanguageService(store);
+var languages = new LanguageService(store, pluginHost.Translations);
 var langApi = new AdminLangApi(languages);
 langApi.Register(api);
 using var adminLogApi = new AdminLogApi(logs, security.Ips, events);
@@ -84,17 +117,40 @@ var adminAccountApi = new AdminAccountApi(accounts)
 adminAccountApi.Register(api);
 var adminMonitorApi = new AdminMonitorApi(security, events, store);
 adminMonitorApi.Register(api);
+var natService = new UpnpNatService(config, systemApi.ServerStatus);
+var domainCheckService = new DomainCheckService();
+var selfCheckService = new SelfCheckService(outboundClientFactory: family => outbound.CreateClient(family));
+await using var dynamicDns = new DynamicDnsService(config, natService, outbound, log: line => logs.Debug?.Write(line));
 var adminNetApi = new AdminNetApi(
-    new PlaceholderNatService(),
-    new PlaceholderDomainCheckService(),
-    new PlaceholderSelfCheckService(),
-    new PlaceholderDynamicDnsService());
+    natService,
+    domainCheckService,
+    selfCheckService,
+    dynamicDns,
+    outbound);
 adminNetApi.Register(api);
-var adminCertApi = new AdminCertApi(
-    new PlaceholderAcmeService(config, events),
-    new FileCertificateStore(config));
+dynamicDns.Start();
+var certificateStore = new FileCertificateStore(config);
+var acmeChallenges = new AcmeChallengeStore();
+var acmeService = new AcmeService(
+    config,
+    events,
+    certificateStore,
+    acmeChallenges,
+    new AcmeServiceOptions
+    {
+        Handler = outbound.CreateHandler(),
+        DnsSolverFactory = dnsConfig => new AcmeDnsSolver(dnsConfig, outbound.CreateClient()),
+    },
+    log: line => logs.Debug?.Write(line));
+await using var renewalService = new AcmeRenewalService(
+    acmeService,
+    certificateStore,
+    events,
+    log: line => logs.Debug?.Write(line));
+systemApi.Renewal = renewalService;
+var adminCertApi = new AdminCertApi(acmeService, certificateStore);
 adminCertApi.Register(api);
-var adminPluginApi = new AdminPluginApi(new PlaceholderPluginService());
+var adminPluginApi = new AdminPluginApi(new PlaceholderPluginService(), pluginHost, config);
 adminPluginApi.Register(api);
 var authApi = new AuthApi(auth, config, accounts);
 authApi.Register(api);
@@ -107,16 +163,16 @@ var embeddedGuiFiles = new EmbeddedGuiFiles(
         SessionFactory = state => authApi.RefreshSessionAsync(state),
     });
 var downloads = new FileDownloadService(config, accounts);
-var browser = new FileBrowserService(config, accounts, downloads.Coordinator);
+var browser = new FileBrowserService(config, accounts, downloads.Coordinator, events);
 browser.Register(api);
 downloads.Browser = browser;
-var uploads = new UploadService(config, accounts, store);
+var uploads = new UploadService(config, accounts, store, events);
 uploads.CleanupUnfinishedUploads();
-var fileOps = new FileOpsService(config, accounts, store);
+var fileOps = new FileOpsService(config, accounts, store, events);
 fileOps.Register(api);
 browser.Ops = fileOps;
 var basicWeb = new BasicWebService(config, customHtml, browser, errorPages, accounts, auth, authApi);
-var webDav = new WebDavService(config, accounts, browser);
+var webDav = new WebDavService(config, accounts, browser, uploads, fileOps);
 security.Register(api);
 
 var hooks = new PipelineHooks
@@ -126,6 +182,9 @@ var hooks = new PipelineHooks
         auth.LoadSession(context, state);
         return false;
     },
+    SelfCheck = selfCheckService.TryHandle,
+    Acme = (context, state) => acmeChallenges.TryHandle(context, state),
+    PluginPipeline = pluginPipeline.InvokeAsync,
     PrepareAuth = auth.AuthenticateAsync,
     EnforceSessionIp = (_, state) => auth.EnforceSessionIp(state),
     UrlLoginPage = (context, state, page) => auth.RenderUrlLoginPageAsync(context, state, page),
@@ -137,6 +196,7 @@ var hooks = new PipelineHooks
     ErrorPage = (context, state, status) => errorPages.SendAsync(context, state, status),
     SharedFiles = async (context, state) =>
         await uploads.HandleAsync(context, state).ConfigureAwait(false)
+        || await fileOps.HandleHttpDeleteAsync(context, state).ConfigureAwait(false)
         || await downloads.ServeSharedFilesAsync(context, state).ConfigureAwait(false),
 };
 security.ConfigureHooks(hooks);
@@ -150,6 +210,7 @@ await using var host = HfsHost.Create(new HfsHostOptions
     Hooks = hooks,
 });
 configHost = host;
+events.Emit(PluginEventNames.App, pluginHost);
 
 try
 {

@@ -123,6 +123,18 @@ public class ConfigTests : IDisposable
     }
 
     [Fact]
+    public void Legacy_Server_Code_Is_Read_And_Flagged_For_Warning()
+    {
+        using var store = new HfsStore(DbPath);
+        var service = new HfsConfigService(store);
+        service.SetValue("server_code", Json("\"echo(1)\""));
+
+        Assert.Equal("echo(1)", service.Current.ServerCode);
+        Assert.True(HfsConfigService.NeedsLegacyServerCodeWarning(service.Current));
+        Assert.False(HfsConfigService.NeedsLegacyServerCodeWarning(new HfsConfig()));
+    }
+
+    [Fact]
     public void SetValues_Unknown_Key_Throws_And_State_Unchanged()
     {
         using var store = new HfsStore(DbPath);
